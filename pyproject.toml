@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "adtech-data-platform"
+version = "0.1.0"
+description = "Bronze/silver/gold reporting pipeline for paid-media platforms, runnable locally on a synthetic ad-tech world."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["duckdb==2.0.1"]
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0"]
+
+[project.scripts]
+adtech = "adtech.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["adtech*"]
+
+[tool.setuptools.package-data]
+adtech = ["transform/sql/*.sql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

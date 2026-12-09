@@ -1,0 +1,43 @@
+-- Delivery of every buying platform in one shape, with spend in USD and the
+-- media-plan line the campaign belongs to. The link to the plan exists only in
+-- the campaign name (<ADV>_<YYYY>Q<N>_<Objective>_PL####), so a campaign named
+-- off-convention gets no plan line here and shows up in gold_unmapped_spend.
+WITH platform_rows AS (
+    SELECT date, 'google_ads' AS platform, account_id, campaign_id, campaign_name,
+           currency, impressions, clicks, cost, CAST(conversions AS BIGINT) AS platform_conversions
+    FROM bronze_google_ads_campaign_daily
+    UNION ALL
+    SELECT date, 'meta', account_id, campaign_id, campaign_name,
+           currency, impressions, clicks, spend, purchases
+    FROM bronze_meta_campaign_daily
+    UNION ALL
+    SELECT date, 'tiktok', account_id, campaign_id, campaign_name,
+           currency, impressions, clicks, spend, conversions
+    FROM bronze_tiktok_campaign_daily
+    UNION ALL
+    -- DV360 has no conversions of its own; the ad server counts them.
+    SELECT date, 'dv360', account_id, insertion_order_id, insertion_order,
+           currency, impressions, clicks, revenue, NULL
+    FROM bronze_dv360_io_daily
+)
+SELECT
+    p.date,
+    p.platform,
+    a.advertiser_id,
+    a.advertiser_name,
+    p.account_id,
+    p.campaign_id,
+    p.campaign_name,
+    -- DuckDB returns '' where BigQuery's REGEXP_EXTRACT returns NULL.
+    NULLIF(regexp_extract(p.campaign_name, 'PL[0-9]{4}'), '') AS plan_line_id,
+    p.impressions,
+    p.clicks,
+    p.currency,
+    p.cost AS cost_local,
+    ROUND(p.cost / fx.units_per_usd, 2) AS cost_usd,
+    p.platform_conversions
+FROM platform_rows AS p
+LEFT JOIN config_platform_accounts AS a
+    ON a.platform = p.platform AND a.account_id = p.account_id
+LEFT JOIN silver_fx_rates AS fx
+    ON fx.date = p.date AND fx.currency = p.currency

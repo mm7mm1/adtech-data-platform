@@ -201,7 +201,7 @@ production privacy release gate.
 ## Mailbox de-identification and leakage-checked splits
 
 ```bash
-head -c 32 /dev/urandom > pseudo.key    # keep it outside the repository
+openssl rand -hex 32 > pseudo.key      # keep it outside the repository
 adtech privacy-emails --output mail-corpus --key-file pseudo.key
 ```
 

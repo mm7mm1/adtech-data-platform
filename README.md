@@ -21,9 +21,10 @@ code, data or identifiers. Every advertiser, account and number here is syntheti
 
 | | Production |
 |---|---|
-| Deployable units | 50+ Cloud Functions (Gen2) and Cloud Run jobs, each on its own Cloud Scheduler cron |
+| Deployable units | 45 Cloud Functions (Gen2) and 8 Cloud Run jobs, run by 71 Cloud Scheduler jobs |
 | Sources | Google Ads, DV360, CM360, Meta, TikTok, a regional ad network, Google Sheets, public APIs |
-| Warehouse | BigQuery: ~90 bronze tables, 13 silver, 10 gold, 50+ SQL models |
+| Warehouse | BigQuery: 121 bronze tables, 13 silver, 16 gold, 50+ SQL models |
+| Data volume | ~2.4 billion rows and ~590 GiB across the layers (December 2026). Bronze alone holds ~1 billion rows (230 GiB), and the largest table holds ~350 million |
 | Code | ~43k lines of Python, ~9k lines of SQL, 80+ test modules |
 | Delivery | 680+ commits and 155 merged pull requests in five months. CI runs the tests and a secret scan, and deploys only the packages a change reaches |
 | Migration | Old and new pipelines ran side by side, with a table-by-table reconciliation of ~90 bronze pairs before the cut-over |

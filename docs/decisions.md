@@ -95,3 +95,31 @@ suite runs in seconds.
 **Cost.** A change in a real API's shape is caught by the production run, not by the tests. The
 parsers fail on a missing column instead of loading wrong data, so the run that catches it does
 not write anything bad.
+
+## 9. Keyed pseudonyms instead of redaction
+
+**Context.** A corpus where every name reads `[REDACTED]` loses who wrote to whom and who is
+mentioned again, which is what a model trained on mail needs. A plain hash keeps that, but anyone
+with a staff list can hash it and match the tokens.
+
+**Decision.** Identifiers become HMAC-SHA256 tokens under a key read from a file, after
+normalization, so formatting variants of one phone number or name share a token. A bare first
+name takes the token of the only header name it matches. The key is never logged; without a key
+file each run gets its own.
+
+**Cost.** For the key holder the output is still personal data under GDPR. A collision of 48-bit
+tokens merges two identities, with odds of about 0.2% across a million distinct values.
+
+## 10. Split by group, audit without the grouping code
+
+**Context.** A random split of messages puts replies of one thread, broadcast copies and
+notifications on both sides of the split, and the test score measures memory.
+
+**Decision.** A thread and its near-duplicates (MinHash and LSH, Jaccard 0.8) form one group. The
+split is a hash of the group, so a group never changes sides when the corpus grows. A separate
+audit compares every cross-split pair exactly and does not reuse LSH, so it also checks that LSH
+missed nothing.
+
+**Cost.** Ratios are nominal on a small corpus, and a split that ends up empty fails the run. The
+exact audit is quadratic and runs on a sample at scale.
+

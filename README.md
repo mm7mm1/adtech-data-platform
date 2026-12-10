@@ -155,3 +155,42 @@ docs/                architecture.md, decisions.md
 
 More detail is in [docs/architecture.md](docs/architecture.md) and
 [docs/decisions.md](docs/decisions.md).
+
+## Document privacy and NER dataset demo
+
+Install the optional privacy dependencies and English spaCy model once:
+
+```bash
+pip install -e '.[privacy,dev]'
+pip install https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+```
+
+Run locally against bundled fixtures with a new output directory:
+
+```bash
+adtech privacy-demo --output privacy-demo-output
+```
+
+The demo extracts text from a generated PDF and a Slack export array. Local Presidio recognizers
+detect names, emails and phone numbers. The demo rebuilds a text-only PDF from scrubbed text and
+writes scrubbed Slack messages to JSON. Source PDF metadata, Slack user IDs and timestamps are
+discarded. The textless PDF fixture goes to quarantine. OCR and layout preservation are outside
+this demo, along with Slack attachments, custom fields and other PII categories.
+
+The separately sourced [PII-synthetic_dataset][ots] by Nandan Manjunatha is bundled under its
+[MIT license][ots-license], with the original notice. The upstream card reports synthetic or
+anonymized data. The demo verifies the bundled file's SHA-256, converts entity strings to
+end-exclusive character offsets and rejects ambiguous, missing or overlapping annotations.
+It groups normalized exact matches, rows sharing normalized annotated values, and masked templates
+with token trigram Jaccard similarity of at least 0.8 into connected components before assigning
+train, validation and test. The nominal ratio is 80/10/10 and group integrity takes precedence.
+This checks observable overlap. Upstream subject IDs and template family IDs are unavailable.
+
+The `synthetic-ner/` directory contains the labeled source text and must be treated separately from
+the scrubbed document exports. The manifest reports the source revision, checksum, rejected rows,
+split counts, quarantine and strict span-level precision and recall on the held-out split for the
+three supported labels. Results characterize this small English sample and are unsuitable as a
+production privacy release gate.
+
+[ots]: https://github.com/Nannigalaxy/PII-synthetic_dataset/tree/e776265d92426ab9ef11f7bea3b9989addc39b63
+[ots-license]: https://github.com/Nannigalaxy/PII-synthetic_dataset/blob/e776265d92426ab9ef11f7bea3b9989addc39b63/LICENSE

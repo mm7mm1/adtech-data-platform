@@ -9,7 +9,7 @@ locally in seconds on a synthetic ad-tech world and needs no credentials.
 python -m venv .venv && . .venv/bin/activate
 pip install -e '.[dev]'
 adtech demo      # replays three months of scheduled runs (~3 s)
-pytest           # 58 tests (~6 s)
+pytest           # 76 tests; without the privacy extra 74 run (~7 s)
 ```
 
 ## Case study: the production system behind it
@@ -138,6 +138,9 @@ adtech/
   monitoring/        freshness watchdog
   warehouse.py       the bronze write contract (windowed rewrite, scoped writes, atomic swap)
   pipeline.py        the daily schedule as functions; cli.py on top of it
+  privacy_*.py       document redaction, the NER corpus, and mailbox de-identification:
+                     privacy_email (maildir intake), privacy_pseudo (keyed tokens),
+                     privacy_dedup (MinHash/LSH, leakage audit), privacy_emails_demo
 tests/               hermetic: in-memory DuckDB, no network, no credentials
 docs/                architecture.md, decisions.md
 ```
@@ -194,3 +197,57 @@ production privacy release gate.
 
 [ots]: https://github.com/Nannigalaxy/PII-synthetic_dataset/tree/e776265d92426ab9ef11f7bea3b9989addc39b63
 [ots-license]: https://github.com/Nannigalaxy/PII-synthetic_dataset/blob/e776265d92426ab9ef11f7bea3b9989addc39b63/LICENSE
+
+## Mailbox de-identification and leakage-checked splits
+
+```bash
+openssl rand -hex 32 > pseudo.key      # keep it outside the repository
+adtech privacy-emails --output mail-corpus --key-file pseudo.key
+```
+
+The command generates an Enron-style maildir export of a fictional company: 753 files, because
+every message sits in the sender's sent folder and in each recipient's inbox, replies that quote
+the whole thread, broadcast mail, automated notifications, an HTML-only newsletter and a stray
+`desktop.ini`. It turns the export into a de-identified train/validation/test corpus:
+
+1. **Intake.** One record per Message-ID (493 copies dropped). Quoted replies, Outlook and Gmail
+   style, are stripped. Unreadable files are quarantined and listed by hash, because mailbox paths
+   name their owners.
+2. **Detection.** Presidio (spaCy NER plus the email and phone recognizers) and a deny list of
+   everyone named in the headers, longest name first.
+3. **Pseudonymization.** HMAC-SHA256 with a key read from a file. A person, an address or a phone
+   number gets the same token in every message and every run (`<PERSON_5b3ffdfe9b1c>`, with
+   `(202) 555-0143` and `+1 202-555-0143` as one number), and "Thanks, Alice" links to Alice
+   Johnson. A plain hash would not do: anyone can hash a staff list and match it. Message ids are
+   keyed hashes too, and send times are generalized to the month.
+4. **Gate.** If any name or address from the headers survives in a subject or a body, the run
+   fails and writes nothing.
+5. **Dedup and grouping.** Exact duplicates are dropped. Near-duplicates are found with MinHash
+   and LSH banding (3-word shingles, Jaccard 0.8, every candidate verified exactly). A thread and
+   its near-duplicates form one group.
+6. **Split.** By a hash of the group, so a group keeps its split when the corpus is rebuilt with
+   more data.
+7. **Audit.** Every cross-split pair is compared exactly, without the LSH that built the split, for
+   the grouped split and for a naive random split of messages.
+
+The generator records every identifier it writes into a message's own text (1,095 spans), so
+detection is scored against ground truth rather than against itself:
+
+| From `manifest.json` | |
+|---|---|
+| Emails and phone numbers removed | 114 of 114 and 178 of 178 |
+| Person names removed, NER only | 57.5% (462 of 803) |
+| Person names removed, NER and the header directory | 93.8% (753 of 803). All 50 misses are people outside the company, 42 of them a bare first name |
+| Over-redacted spans | 4 ("Agenda") |
+| Naive message split | 30 threads on both sides, 17 near-duplicate pairs across splits (11 identical), 6 of 52 evaluation records with a twin in another split |
+| Grouped split | 0 threads on both sides, 0 near-duplicate pairs |
+| Test-set people who also appear in train | 90-100%, depending on the key |
+
+What this does not show. A 94% name recall is not a release gate: the misses are outside people
+the small spaCy model does not tag, and the next steps would be a transformer NER model, a
+reviewed sample and a recall threshold that fails the run. The split is clean of shared text and
+threads, yet nine in ten test-set people or more also appear in train: one company's mail cannot give a
+test set of unseen people, which needs people held out on purpose or another source. The audit is
+quadratic by design; at scale it runs on a sample, and Spark's `MinHashLSH` or `datasketch` take
+over from the pure-Python LSH. With 80 threads the 80/10/10 split is nominal, and a key that leaves
+a split empty fails the run.

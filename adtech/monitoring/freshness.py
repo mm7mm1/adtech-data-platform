@@ -49,7 +49,9 @@ CHECKS = (
 def lagging_tables(wh: Warehouse, today: date, checks=CHECKS) -> list[Lag]:
     lagging = []
     for check in checks:
-        last = wh.scalar(f"SELECT MAX({check.date_column}) FROM {check.table}") if wh.table_exists(check.table) else None
+        last = (
+            wh.scalar(f"SELECT MAX({check.date_column}) FROM {check.table}") if wh.table_exists(check.table) else None
+        )
         lag = (today - last).days if last else None
         if lag is None or lag > check.max_lag_days:
             lagging.append(Lag(check.table, last, lag, check.max_lag_days))

@@ -97,8 +97,10 @@ def test_pseudonyms_are_consistent_keyed_and_linked():
     assert pseudo.token("PHONE_NUMBER", "+1 202-555-0143") == pseudo.token("PHONE_NUMBER", "(202) 555-0143")
     assert pseudo.token("PERSON", "robert") == pseudo.token("PERSON", "Robert  Okafor")
     # Two Alices: a bare first name stays its own token.
-    assert pseudo.token("PERSON", "Alice") not in {pseudo.token("PERSON", "Alice Johnson"),
-                                                   pseudo.token("PERSON", "Alice Novak")}
+    assert pseudo.token("PERSON", "Alice") not in {
+        pseudo.token("PERSON", "Alice Johnson"),
+        pseudo.token("PERSON", "Alice Novak"),
+    }
     assert Pseudonymizer(b"x" * 32).token("PERSON", "Robert Okafor") != pseudo.token("PERSON", "Robert Okafor")
     assert pseudo.token("EMAIL_ADDRESS", "A@B.COM").startswith("<EMAIL_")
     assert "k" * 32 not in repr(pseudo)
@@ -111,14 +113,14 @@ def test_overlapping_detections_become_one_token():
     text = "Write to alice.johnson@example.com today"
     hits = {Span(9, 34, "EMAIL_ADDRESS"), Span(9, 22, "PERSON")}
     assert pseudonymize(text, hits, pseudo.token) == (
-        f"Write to {pseudo.token('EMAIL_ADDRESS', 'alice.johnson@example.com')} today")
+        f"Write to {pseudo.token('EMAIL_ADDRESS', 'alice.johnson@example.com')} today"
+    )
 
 
 def test_lsh_finds_every_pair_that_brute_force_finds(records):
     texts = [r.text for r in records[0]]
     sets = [shingles(t) for t in texts]
-    brute = {(i, j) for i in range(len(texts)) for j in range(i + 1, len(texts))
-             if jaccard(sets[i], sets[j]) >= 0.8}
+    brute = {(i, j) for i in range(len(texts)) for j in range(i + 1, len(texts)) if jaccard(sets[i], sets[j]) >= 0.8}
     assert brute
     assert {(i, j) for i, j, _ in near_duplicates(texts)} == brute
 

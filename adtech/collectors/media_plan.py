@@ -35,8 +35,14 @@ HEADERS = {
     "Budget, USD": "budget_usd",
     "Planned impressions": "planned_impressions",
 }
-PLATFORMS = {"google ads": "google_ads", "meta": "meta", "facebook": "meta", "tiktok": "tiktok",
-             "dv360": "dv360", "dv 360": "dv360"}
+PLATFORMS = {
+    "google ads": "google_ads",
+    "meta": "meta",
+    "facebook": "meta",
+    "tiktok": "tiktok",
+    "dv360": "dv360",
+    "dv 360": "dv360",
+}
 PLAN_LINE_ID = re.compile(r"PL\d{4}")
 
 

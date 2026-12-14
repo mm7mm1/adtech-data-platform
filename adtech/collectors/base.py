@@ -43,8 +43,10 @@ class RunSummary:
     unit: str = "accounts"
 
     def line(self) -> str:
-        text = (f"{self.collector} [{self.mode}] {self.start}..{self.end}: "
-                f"{len(self.written)} {self.unit}, {self.rows} rows")
+        text = (
+            f"{self.collector} [{self.mode}] {self.start}..{self.end}: "
+            f"{len(self.written)} {self.unit}, {self.rows} rows"
+        )
         if self.skipped:
             text += f"; skipped: {describe_failures(self.skipped)}"
         return text
@@ -122,12 +124,21 @@ class AccountCollector(Collector):
 
         # The run rewrites exactly the accounts it refetched; the skipped ones keep their rows.
         summary.rows = self.wh.replace_window(
-            self.table, self.schema, rows, start=start, end=end, loaded_at=ctx.loaded_at,
-            scope_column=self.key_column, scope=pool,
+            self.table,
+            self.schema,
+            rows,
+            start=start,
+            end=end,
+            loaded_at=ctx.loaded_at,
+            scope_column=self.key_column,
+            scope=pool,
         )
         summary.written = sorted(pool)
         if summary.skipped:
-            log.error("%s: skipped accounts keep their previous rows until the retry run; skipped: %s",
-                      self.name, describe_failures(summary.skipped))
+            log.error(
+                "%s: skipped accounts keep their previous rows until the retry run; skipped: %s",
+                self.name,
+                describe_failures(summary.skipped),
+            )
         log.info(summary.line())
         return summary

@@ -28,7 +28,7 @@ def shingles(text: str, k: int = SHINGLE) -> frozenset[str]:
     words = re.findall(r"\w+", unicodedata.normalize("NFKC", text).casefold())
     if len(words) <= k:
         return frozenset([" ".join(words)]) if words else frozenset()
-    return frozenset(" ".join(words[i:i + k]) for i in range(len(words) - k + 1))
+    return frozenset(" ".join(words[i : i + k]) for i in range(len(words) - k + 1))
 
 
 def jaccard(a: frozenset, b: frozenset) -> float:
@@ -45,8 +45,7 @@ class MinHasher:
     def signature(self, items: frozenset[str]) -> tuple[int, ...]:
         if not items:
             return (MERSENNE,) * len(self.params)
-        hashes = [int.from_bytes(hashlib.blake2b(item.encode(), digest_size=8).digest(), "big")
-                  for item in items]
+        hashes = [int.from_bytes(hashlib.blake2b(item.encode(), digest_size=8).digest(), "big") for item in items]
         return tuple(min((a * h + b) % MERSENNE for h in hashes) for a, b in self.params)
 
 
@@ -56,7 +55,7 @@ def candidate_pairs(signatures: list[tuple[int, ...]], bands: int = BANDS) -> se
     for band in range(bands):
         buckets: dict[tuple, list[int]] = defaultdict(list)
         for i, signature in enumerate(signatures):
-            buckets[signature[band * rows:(band + 1) * rows]].append(i)
+            buckets[signature[band * rows : (band + 1) * rows]].append(i)
         for members in buckets.values():
             pairs.update(combinations(members, 2))
     return pairs
@@ -77,8 +76,11 @@ def near_duplicates(texts: list[str], threshold: float = THRESHOLD) -> list[tupl
 def leakage_audit(rows: list[tuple[str, str, str]], threshold: float = THRESHOLD) -> dict:
     """rows: (split, group, text). Exact and quadratic by design, see the module docstring."""
     sets = [shingles(text) for _, _, text in rows]
-    cross = [(i, j, score) for i, j in combinations(range(len(rows)), 2)
-             if rows[i][0] != rows[j][0] and (score := jaccard(sets[i], sets[j])) >= threshold]
+    cross = [
+        (i, j, score)
+        for i, j in combinations(range(len(rows)), 2)
+        if rows[i][0] != rows[j][0] and (score := jaccard(sets[i], sets[j])) >= threshold
+    ]
     evaluated = {k for i, j, _ in cross for k in (i, j) if rows[k][0] != "train"}
     splits_of: dict[str, set[str]] = defaultdict(set)
     for split, group, _ in rows:

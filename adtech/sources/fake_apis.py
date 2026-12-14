@@ -58,8 +58,9 @@ class _FakeApi:
         if self.world.advertiser_by_account(self.platform, account_id) is None:
             raise PlatformError(self.platform, 403, f"no access to account {account_id}")
 
-    def _delivery(self, campaigns: list[Campaign], start: date, end: date,
-                  maturity: dict[int, float] | None = None) -> Iterator[tuple[date, Campaign, Delivery]]:
+    def _delivery(
+        self, campaigns: list[Campaign], start: date, end: date, maturity: dict[int, float] | None = None
+    ) -> Iterator[tuple[date, Campaign, Delivery]]:
         for campaign in campaigns:
             for day in days_between(start, end):
                 if maturity:
@@ -88,14 +89,16 @@ class GoogleAdsApi(_FakeApi):
                 "costMicros": str(round(self.world.local_cost(campaign, day, d.cost_usd) * 1_000_000)),
                 "conversions": float(d.conversions),
             }
-            results.append({
-                "customer": {"id": customer_id, "currencyCode": campaign.advertiser.currency},
-                "campaign": {"id": campaign.campaign_id, "name": campaign.name},
-                "segments": {"date": day.isoformat()},
-                "metrics": {k: v for k, v in metrics.items() if float(v) != 0},
-            })
+            results.append(
+                {
+                    "customer": {"id": customer_id, "currencyCode": campaign.advertiser.currency},
+                    "campaign": {"id": campaign.campaign_id, "name": campaign.name},
+                    "segments": {"date": day.isoformat()},
+                    "metrics": {k: v for k, v in metrics.items() if float(v) != 0},
+                }
+            )
         offset = int(page_token or 0)
-        response = {"results": results[offset:offset + self.page_size]}
+        response = {"results": results[offset : offset + self.page_size]}
         if offset + self.page_size < len(results):
             response["nextPageToken"] = str(offset + self.page_size)
         return response
@@ -125,17 +128,19 @@ class MetaApi(_FakeApi):
                     {"action_type": "offsite_conversion.fb_pixel_purchase", "value": str(d.conversions)},
                     {"action_type": "omni_purchase", "value": str(d.conversions)},
                 ]
-            rows.append({
-                "date_start": day.isoformat(),
-                "date_stop": day.isoformat(),
-                "account_currency": campaign.advertiser.currency,
-                "campaign_id": campaign.campaign_id,
-                "campaign_name": campaign.name,
-                "impressions": str(d.impressions),
-                "clicks": str(d.clicks),
-                "spend": f"{self.world.local_cost(campaign, day, d.cost_usd):.2f}",
-                "actions": actions,
-            })
+            rows.append(
+                {
+                    "date_start": day.isoformat(),
+                    "date_stop": day.isoformat(),
+                    "account_currency": campaign.advertiser.currency,
+                    "campaign_id": campaign.campaign_id,
+                    "campaign_name": campaign.name,
+                    "impressions": str(d.impressions),
+                    "clicks": str(d.clicks),
+                    "spend": f"{self.world.local_cost(campaign, day, d.cost_usd):.2f}",
+                    "actions": actions,
+                }
+            )
         run_id = str(next(self._ids))
         self._jobs[run_id] = {"rows": rows, "polls": 0}
         return run_id
@@ -144,8 +149,11 @@ class MetaApi(_FakeApi):
         job = self._jobs[run_id]
         job["polls"] += 1
         done = job["polls"] >= self.polls_until_done
-        return {"id": run_id, "async_status": "Job Completed" if done else "Job Running",
-                "async_percent_completion": 100 if done else 50}
+        return {
+            "id": run_id,
+            "async_status": "Job Completed" if done else "Job Running",
+            "async_percent_completion": 100 if done else 50,
+        }
 
     def job_results(self, run_id: str, after: str | None = None) -> dict:
         rows = self._jobs[run_id]["rows"]
@@ -153,7 +161,7 @@ class MetaApi(_FakeApi):
         paging = {"cursors": {"after": str(offset + self.page_size)}}
         if offset + self.page_size < len(rows):
             paging["next"] = f"https://graph.invalid/{run_id}/insights?after={offset + self.page_size}"
-        return {"data": rows[offset:offset + self.page_size], "paging": paging}
+        return {"data": rows[offset : offset + self.page_size], "paging": paging}
 
 
 class TikTokApi(_FakeApi):
@@ -181,13 +189,25 @@ class TikTokApi(_FakeApi):
                 },
             }
             for day, c, d in self._account_delivery(
-                advertiser_id, date.fromisoformat(start_date), date.fromisoformat(end_date))
+                advertiser_id, date.fromisoformat(start_date), date.fromisoformat(end_date)
+            )
         ]
         total_page = max(1, math.ceil(len(rows) / self.page_size))
-        chunk = rows[(page - 1) * self.page_size:page * self.page_size]
-        return {"code": 0, "message": "OK", "request_id": f"req-{next(self._ids)}",
-                "data": {"list": chunk, "page_info": {"page": page, "page_size": self.page_size,
-                                                      "total_number": len(rows), "total_page": total_page}}}
+        chunk = rows[(page - 1) * self.page_size : page * self.page_size]
+        return {
+            "code": 0,
+            "message": "OK",
+            "request_id": f"req-{next(self._ids)}",
+            "data": {
+                "list": chunk,
+                "page_info": {
+                    "page": page,
+                    "page_size": self.page_size,
+                    "total_number": len(rows),
+                    "total_page": total_page,
+                },
+            },
+        }
 
 
 class Dv360Api(_FakeApi):
@@ -221,13 +241,33 @@ class Dv360Api(_FakeApi):
     def _csv(self, advertiser_id: str, start: date, end: date) -> str:
         out = io.StringIO()
         writer = csv.writer(out, lineterminator="\n")
-        writer.writerow(["Date", "Advertiser ID", "Insertion Order", "Insertion Order ID",
-                         "Advertiser Currency", "Impressions", "Clicks", "Revenue (Adv Currency)"])
+        writer.writerow(
+            [
+                "Date",
+                "Advertiser ID",
+                "Insertion Order",
+                "Insertion Order ID",
+                "Advertiser Currency",
+                "Impressions",
+                "Clicks",
+                "Revenue (Adv Currency)",
+            ]
+        )
         totals = [0, 0, 0.0]
         for day, c, d in self._account_delivery(advertiser_id, start, end):
             revenue = self.world.local_cost(c, day, d.cost_usd)
-            writer.writerow([day.strftime("%Y/%m/%d"), advertiser_id, c.name, c.campaign_id,
-                             c.advertiser.currency, d.impressions, d.clicks, f"{revenue:.2f}"])
+            writer.writerow(
+                [
+                    day.strftime("%Y/%m/%d"),
+                    advertiser_id,
+                    c.name,
+                    c.campaign_id,
+                    c.advertiser.currency,
+                    d.impressions,
+                    d.clicks,
+                    f"{revenue:.2f}",
+                ]
+            )
             totals = [totals[0] + d.impressions, totals[1] + d.clicks, totals[2] + revenue]
         writer.writerow(["", "", "", "", "", totals[0], totals[1], f"{totals[2]:.2f}"])
         writer.writerow([])
@@ -270,8 +310,17 @@ class Cm360Api(_FakeApi):
         writer.writerow(["Date Range:", f"{start:%Y-%m-%d} - {end:%Y-%m-%d}"])
         writer.writerow([])
         writer.writerow(["Report Fields"])
-        writer.writerow(["Date", "Advertiser ID", "Campaign", "Activity", "Total Conversions",
-                         "Click-through Conversions", "View-through Conversions"])
+        writer.writerow(
+            [
+                "Date",
+                "Advertiser ID",
+                "Campaign",
+                "Activity",
+                "Total Conversions",
+                "Click-through Conversions",
+                "View-through Conversions",
+            ]
+        )
         totals = [0, 0, 0]
         campaigns = self.world.cm_campaigns(advertiser_id)
         for day, c, d in self._delivery(campaigns, start, end, CONVERSION_MATURITY):
@@ -309,8 +358,11 @@ class FxApi(_FakeApi):
         while self.world.fx_fixing("EUR", fixing_day) is None:
             fixing_day -= timedelta(days=1)
         currencies = sorted({a.currency for a in self.world.advertisers} | {"USD"})
-        return {"base": "USD", "date": fixing_day.isoformat(),
-                "rates": {c: self.world.fx_fixing(c, fixing_day) for c in currencies}}
+        return {
+            "base": "USD",
+            "date": fixing_day.isoformat(),
+            "rates": {c: self.world.fx_fixing(c, fixing_day) for c in currencies},
+        }
 
 
 @dataclass
@@ -326,5 +378,9 @@ class Platforms:
     @classmethod
     def fake(cls, world: World, today: date, faults: FaultInjector | None = None) -> Platforms:
         faults = faults or FaultInjector()
-        return cls(*(api(world, today, faults) for api in
-                     (GoogleAdsApi, MetaApi, TikTokApi, Dv360Api, Cm360Api, SheetsApi, FxApi)))
+        return cls(
+            *(
+                api(world, today, faults)
+                for api in (GoogleAdsApi, MetaApi, TikTokApi, Dv360Api, Cm360Api, SheetsApi, FxApi)
+            )
+        )

@@ -63,9 +63,9 @@ def curate(rows: list[dict]) -> tuple[list[Example], int]:
 def template_shingles(example: Example) -> set[tuple[str, ...]]:
     masked = example.text
     for span in reversed(example.spans):
-        masked = masked[:span.start] + " ENTITY " + masked[span.end:]
+        masked = masked[: span.start] + " ENTITY " + masked[span.end :]
     words = normalize(masked).split()
-    return {tuple(words[i:i + 3]) for i in range(max(1, len(words) - 2))}
+    return {tuple(words[i : i + 3]) for i in range(max(1, len(words) - 2))}
 
 
 def grouped_split(examples: list[Example]) -> dict[str, list[Example]]:

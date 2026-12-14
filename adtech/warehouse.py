@@ -50,10 +50,12 @@ class Warehouse:
         self.con.execute(sql, params or [])
 
     def table_exists(self, name: str) -> bool:
-        return bool(self.scalar(
-            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name = ?",
-            [name],
-        ))
+        return bool(
+            self.scalar(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name = ?",
+                [name],
+            )
+        )
 
     def tables(self) -> list[str]:
         rows = self.con.execute(
@@ -77,8 +79,9 @@ class Warehouse:
             return None
         return self.scalar(f"SELECT MAX({LOADED_AT}) FROM {table}")
 
-    def stale_keys(self, table: str, key_column: str, *, start: date, end: date, today: date,
-                   date_column: str = "date") -> set[str]:
+    def stale_keys(
+        self, table: str, key_column: str, *, start: date, end: date, today: date, date_column: str = "date"
+    ) -> set[str]:
         """Keys with rows in the window that no run of `today` has rewritten.
 
         Derived from the table itself, so a retry run needs no state of its own:
@@ -147,8 +150,9 @@ class Warehouse:
             self._insert(table, schema, rows, loaded_at)
         return len(rows)
 
-    def replace_table(self, table: str, schema: Schema, rows: Iterable[Mapping[str, Any]], *,
-                      loaded_at: datetime) -> int:
+    def replace_table(
+        self, table: str, schema: Schema, rows: Iterable[Mapping[str, Any]], *, loaded_at: datetime
+    ) -> int:
         """Swap the whole content of a snapshot table (a config registry, the media plan)."""
         rows = list(rows)
         self.ensure_table(table, schema)
@@ -178,7 +182,7 @@ class Warehouse:
         columns = [*schema, LOADED_AT]
         placeholder = "(" + ", ".join(["?"] * len(columns)) + ")"
         for offset in range(0, len(rows), _INSERT_CHUNK):
-            chunk = rows[offset:offset + _INSERT_CHUNK]
+            chunk = rows[offset : offset + _INSERT_CHUNK]
             params: list[Any] = []
             for row in chunk:
                 missing = [c for c in schema if c not in row]

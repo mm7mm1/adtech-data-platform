@@ -44,8 +44,7 @@ def extract_pdf(content: bytes) -> list[str]:
 def extract_slack(content: str) -> list[str]:
     messages = json.loads(content)
     if not isinstance(messages, list) or any(
-        not isinstance(message, dict) or not isinstance(message.get("text"), str)
-        for message in messages
+        not isinstance(message, dict) or not isinstance(message.get("text"), str) for message in messages
     ):
         raise ValueError("Expected a Slack channel export array with text messages")
     return [message["text"] for message in messages]
@@ -55,16 +54,19 @@ def detector():
     from presidio_analyzer import AnalyzerEngine
     from presidio_analyzer.nlp_engine import NlpEngineProvider
 
-    engine = NlpEngineProvider(nlp_configuration={
-        "nlp_engine_name": "spacy",
-        "models": [{"lang_code": "en", "model_name": "en_core_web_sm"}],
-    }).create_engine()
+    engine = NlpEngineProvider(
+        nlp_configuration={
+            "nlp_engine_name": "spacy",
+            "models": [{"lang_code": "en", "model_name": "en_core_web_sm"}],
+        }
+    ).create_engine()
     return AnalyzerEngine(nlp_engine=engine, supported_languages=["en"])
 
 
 def detect(analyzer, text: str) -> set[Span]:
-    return {Span(hit.start, hit.end, hit.entity_type)
-            for hit in analyzer.analyze(text, language="en", entities=ENTITIES)}
+    return {
+        Span(hit.start, hit.end, hit.entity_type) for hit in analyzer.analyze(text, language="en", entities=ENTITIES)
+    }
 
 
 def redact(text: str, hits: set[Span]) -> str:
@@ -93,7 +95,9 @@ def evaluate(analyzer, examples) -> dict:
     for label, count in counts.items():
         tp, fp, fn = count["tp"], count["fp"], count["fn"]
         result[label] = {
-            "tp": tp, "fp": fp, "fn": fn,
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
             "precision": tp / (tp + fp) if tp + fp else None,
             "recall": tp / (tp + fn) if tp + fn else None,
         }
@@ -115,9 +119,13 @@ def run(output: Path) -> dict:
         staged = Path(temp) / "result"
         staged.mkdir()
         pdf_pages = extract_pdf(pdf_bytes([PDF_TEXT]))
-        slack_messages = extract_slack(json.dumps([
-            {"text": SLACK_TEXT, "user": "U123", "ts": "1700000000.000001"},
-        ]))
+        slack_messages = extract_slack(
+            json.dumps(
+                [
+                    {"text": SLACK_TEXT, "user": "U123", "ts": "1700000000.000001"},
+                ]
+            )
+        )
         # Include an intentionally textless PDF to exercise the quarantine path.
         from pypdf import PdfWriter
 
@@ -130,13 +138,17 @@ def run(output: Path) -> dict:
         except ValueError:
             quarantined.append({"document_id": "pdf-textless", "reason": "no_text_layer"})
 
-        (staged / "redacted.pdf").write_bytes(pdf_bytes([
-            redact(text, detect(analyzer, text)) for text in pdf_pages
-        ]))
-        (staged / "redacted-slack.json").write_text(json.dumps([
-            {"message_index": index, "text": redact(text, detect(analyzer, text))}
-            for index, text in enumerate(slack_messages)
-        ], indent=2), encoding="utf-8")
+        (staged / "redacted.pdf").write_bytes(pdf_bytes([redact(text, detect(analyzer, text)) for text in pdf_pages]))
+        (staged / "redacted-slack.json").write_text(
+            json.dumps(
+                [
+                    {"message_index": index, "text": redact(text, detect(analyzer, text))}
+                    for index, text in enumerate(slack_messages)
+                ],
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         corpus = staged / "synthetic-ner"
         corpus.mkdir()
         for name, examples in splits.items():

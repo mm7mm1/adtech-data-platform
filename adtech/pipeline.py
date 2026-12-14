@@ -79,10 +79,12 @@ def incident(world: World) -> FaultInjector:
     meta_account = world.advertisers[0].accounts["meta"]
     tiktok_account = world.advertisers[-1].accounts["tiktok"]
     outage = PlatformError("meta", 2, "an unexpected error has occurred, please retry", transient=True)
-    return FaultInjector({
-        ("meta", meta_account): [outage] * 3,
-        ("tiktok", tiktok_account): [PlatformError("tiktok", 40100, "too many requests", transient=True)],
-    })
+    return FaultInjector(
+        {
+            ("meta", meta_account): [outage] * 3,
+            ("tiktok", tiktok_account): [PlatformError("tiktok", 40100, "too many requests", transient=True)],
+        }
+    )
 
 
 def run_day(
@@ -104,9 +106,16 @@ def run_day(
     return DayResult(day, morning, retry, builds)
 
 
-def simulate(wh: Warehouse, world: World, *, today: date, days: int, with_incident: bool = True,
-             sleep: Callable[[float], None] = no_sleep,
-             on_day: Callable[[date, bool], None] | None = None) -> list[DayResult]:
+def simulate(
+    wh: Warehouse,
+    world: World,
+    *,
+    today: date,
+    days: int,
+    with_incident: bool = True,
+    sleep: Callable[[float], None] = no_sleep,
+    on_day: Callable[[date, bool], None] | None = None,
+) -> list[DayResult]:
     """Replay `days` days of scheduled runs ending on `today`.
 
     Silver and gold are full rebuilds, so they are built on the last day only:

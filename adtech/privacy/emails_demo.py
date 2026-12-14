@@ -55,21 +55,24 @@ def deidentify(messages: list[Message], find, pseudo: Pseudonymizer) -> tuple[li
     records, hits = [], {}
     for m in messages:
         hits[m.message_id] = find(m.body)
-        records.append(Record(
-            id=pseudo.digest("message", m.message_id),
-            thread=pseudo.digest("message", m.thread_id),
-            month=m.month,
-            sender=pseudo.token("EMAIL_ADDRESS", m.sender[1]),
-            recipients=tuple(pseudo.token("EMAIL_ADDRESS", addr) for _, addr in m.recipients),
-            subject=pseudonymize(m.subject, find(m.subject), pseudo.token),
-            text=pseudonymize(m.body, hits[m.message_id], pseudo.token),
-        ))
+        records.append(
+            Record(
+                id=pseudo.digest("message", m.message_id),
+                thread=pseudo.digest("message", m.thread_id),
+                month=m.month,
+                sender=pseudo.token("EMAIL_ADDRESS", m.sender[1]),
+                recipients=tuple(pseudo.token("EMAIL_ADDRESS", addr) for _, addr in m.recipients),
+                subject=pseudonymize(m.subject, find(m.subject), pseudo.token),
+                text=pseudonymize(m.body, hits[m.message_id], pseudo.token),
+            )
+        )
     return records, hits
 
 
 def residual_identifiers(records: list[Record], people: list[tuple[str, str]]) -> int:
-    values = sorted({v for name, addr in people for v in (addr, *([name, name.split()[0]] if name else []))},
-                    key=len, reverse=True)
+    values = sorted(
+        {v for name, addr in people for v in (addr, *([name, name.split()[0]] if name else []))}, key=len, reverse=True
+    )
     pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, values)) + r")(?!\w)", re.IGNORECASE)
     return sum(1 for r in records if pattern.search(r.subject) or pattern.search(r.text))
 
@@ -100,12 +103,15 @@ def score(messages: list[Message], truth: dict, hits: dict) -> dict:
             counts[span.label]["removed" if removed else "missed"] += 1
         for h in found:
             if not any(h.start < s.end and s.start < h.end for s in expected):
-                over[m.body[h.start:h.end]] += 1
+                over[m.body[h.start : h.end]] += 1
     result: dict = {}
     for label, count in counts.items():
         total = count["removed"] + count["missed"]
-        result[label] = {"spans": total, "missed": count["missed"],
-                         "removal_recall": round(count["removed"] / total, 3) if total else None}
+        result[label] = {
+            "spans": total,
+            "missed": count["missed"],
+            "removal_recall": round(count["removed"] / total, 3) if total else None,
+        }
     result["over_redacted"] = sum(over.values())
     result["over_redacted_most_common"] = [text for text, _ in over.most_common(5)]
     return result
@@ -145,7 +151,7 @@ def curate(records: list[Record], seed: int = SEED) -> tuple[dict[str, list[Reco
 
     shuffled = random.Random(seed).sample(records, len(records))
     cut = (int(len(shuffled) * 0.8), int(len(shuffled) * 0.9))
-    naive = dict(zip(SPLITS, (shuffled[:cut[0]], shuffled[cut[0]:cut[1]], shuffled[cut[1]:]), strict=True))
+    naive = dict(zip(SPLITS, (shuffled[: cut[0]], shuffled[cut[0] : cut[1]], shuffled[cut[1] :]), strict=True))
 
     def rows(split: dict[str, list[Record]]) -> list[tuple[str, str, str]]:
         return [(name, r.thread, r.text) for name, part in split.items() for r in part]
@@ -160,12 +166,12 @@ def curate(records: list[Record], seed: int = SEED) -> tuple[dict[str, list[Reco
         "near_duplicate_pairs": len(pairs),
         "groups": len(members),
         "splits": {name: len(part) for name, part in splits.items()},
-        "leakage": {"naive_message_split": leakage_audit(rows(naive)),
-                    "grouped_split": leakage_audit(rows(splits))},
+        "leakage": {"naive_message_split": leakage_audit(rows(naive)), "grouped_split": leakage_audit(rows(splits))},
         # Clean text can still repeat people: in one company's mail almost everyone in test also
         # appears in train, so a score on this test set is a score on seen names.
         "test_people_seen_in_train": round(len(test_people & people(splits["train"])) / len(test_people), 3)
-        if test_people else None,
+        if test_people
+        else None,
     }
     return splits, report
 
@@ -176,8 +182,11 @@ def presidio_finder(analyzer, deny: list[str]):
     adhoc = [PatternRecognizer(supported_entity="PERSON", name="header_directory", deny_list=deny)] if deny else None
 
     def find(text: str) -> set[Span]:
-        return {Span(hit.start, hit.end, hit.entity_type) for hit in analyzer.analyze(
-            text, language="en", entities=list(ENTITIES), ad_hoc_recognizers=adhoc)}
+        return {
+            Span(hit.start, hit.end, hit.entity_type)
+            for hit in analyzer.analyze(text, language="en", entities=list(ENTITIES), ad_hoc_recognizers=adhoc)
+        }
+
     return find
 
 
@@ -211,8 +220,10 @@ def run(output: Path, key_file: Path | None = None) -> dict:
 
     manifest = {
         "intake": intake,
-        "pseudonymization": {"key": "file" if key_file else "ephemeral, tokens differ between runs",
-                             "token_bits": TOKEN_HEX * 4},
+        "pseudonymization": {
+            "key": "file" if key_file else "ephemeral, tokens differ between runs",
+            "token_bits": TOKEN_HEX * 4,
+        },
         "detection": detection,
         "residual_header_identities": 0,
         **corpus,

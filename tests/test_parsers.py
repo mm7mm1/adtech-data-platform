@@ -9,31 +9,52 @@ from adtech.sources.fake_apis import SheetsApi
 
 
 def test_google_ads_converts_micros_and_fills_omitted_metrics():
-    row = google_ads.parse_row({
-        "customer": {"currencyCode": "EUR"},
-        "campaign": {"id": "123", "name": "NWR_2026Q4_Reach_PL0001"},
-        "segments": {"date": "2026-11-02"},
-        "metrics": {"impressions": "1500", "costMicros": "12345678"},
-    }, "999")
+    row = google_ads.parse_row(
+        {
+            "customer": {"currencyCode": "EUR"},
+            "campaign": {"id": "123", "name": "NWR_2026Q4_Reach_PL0001"},
+            "segments": {"date": "2026-11-02"},
+            "metrics": {"impressions": "1500", "costMicros": "12345678"},
+        },
+        "999",
+    )
     assert row["date"] == date(2026, 11, 2)
     assert row["cost"] == pytest.approx(12.345678)
     assert row["clicks"] == 0 and row["conversions"] == 0.0
 
 
-@pytest.mark.parametrize("actions, expected", [
-    ([{"action_type": "offsite_conversion.fb_pixel_purchase", "value": "3"},
-      {"action_type": "omni_purchase", "value": "3"}], 3),
-    ([{"action_type": "offsite_conversion.fb_pixel_purchase", "value": "2"}], 2),
-    ([{"action_type": "link_click", "value": "40"}], 0),
-    (None, 0),
-])
+@pytest.mark.parametrize(
+    "actions, expected",
+    [
+        (
+            [
+                {"action_type": "offsite_conversion.fb_pixel_purchase", "value": "3"},
+                {"action_type": "omni_purchase", "value": "3"},
+            ],
+            3,
+        ),
+        ([{"action_type": "offsite_conversion.fb_pixel_purchase", "value": "2"}], 2),
+        ([{"action_type": "link_click", "value": "40"}], 0),
+        (None, 0),
+    ],
+)
 def test_meta_counts_a_purchase_once_whatever_types_report_it(actions, expected):
     assert meta.purchases(actions) == expected
 
 
 def test_meta_row_keeps_the_bare_account_id():
-    row = meta.parse_row({"date_start": "2026-11-02", "campaign_id": "1", "campaign_name": "x",
-                          "account_currency": "USD", "impressions": "10", "clicks": "1", "spend": "4.20"}, "555")
+    row = meta.parse_row(
+        {
+            "date_start": "2026-11-02",
+            "campaign_id": "1",
+            "campaign_name": "x",
+            "account_currency": "USD",
+            "impressions": "10",
+            "clicks": "1",
+            "spend": "4.20",
+        },
+        "555",
+    )
     assert row["account_id"] == "555" and row["spend"] == 4.2 and row["purchases"] == 0
 
 
@@ -47,11 +68,20 @@ def test_tiktok_error_inside_a_200_raises_with_its_code():
 
 
 def test_tiktok_row_takes_the_date_from_the_timestamp():
-    row = tiktok.parse_row({
-        "dimensions": {"campaign_id": "7", "stat_time_day": "2026-11-02 00:00:00"},
-        "metrics": {"campaign_name": "x", "currency": "PLN", "spend": "1.50", "impressions": "100",
-                    "clicks": "2", "conversion": "1"},
-    }, "42")
+    row = tiktok.parse_row(
+        {
+            "dimensions": {"campaign_id": "7", "stat_time_day": "2026-11-02 00:00:00"},
+            "metrics": {
+                "campaign_name": "x",
+                "currency": "PLN",
+                "spend": "1.50",
+                "impressions": "100",
+                "clicks": "2",
+                "conversion": "1",
+            },
+        },
+        "42",
+    )
     assert row["date"] == date(2026, 11, 2) and row["spend"] == 1.5 and row["conversions"] == 1
 
 
@@ -99,8 +129,16 @@ def test_cm360_report_without_the_fields_marker_is_rejected():
         cm360.parse_report("Date,Campaign\n2026-11-01,x\n", "5001")
 
 
-HEADER = ["Plan line", "Advertiser", "Platform", "Objective", "Flight start", "Flight end",
-          "Budget, USD", "Planned impressions"]
+HEADER = [
+    "Plan line",
+    "Advertiser",
+    "Platform",
+    "Objective",
+    "Flight start",
+    "Flight end",
+    "Budget, USD",
+    "Planned impressions",
+]
 
 
 def test_plan_sheet_of_the_world_parses_whole(world):

@@ -25,8 +25,13 @@ def test_a_model_listed_before_its_source_is_caught():
 
 def test_a_narrowed_run_takes_the_upstream_models_along():
     assert [m.name for m in with_upstream(["gold_pacing"])] == [
-        "silver_fx_rates", "silver_media_plan", "silver_media_daily", "silver_conversions_daily",
-        "gold_plan_line_daily", "gold_pacing"]
+        "silver_fx_rates",
+        "silver_media_plan",
+        "silver_media_daily",
+        "silver_conversions_daily",
+        "gold_plan_line_daily",
+        "gold_pacing",
+    ]
 
 
 def test_every_dollar_is_either_in_a_plan_line_or_in_unmapped_spend(loaded):
@@ -38,8 +43,15 @@ def test_every_dollar_is_either_in_a_plan_line_or_in_unmapped_spend(loaded):
 
 
 def test_silver_has_every_bronze_media_row(loaded):
-    bronze = sum(loaded.row_count(t) for t in ("bronze_google_ads_campaign_daily", "bronze_meta_campaign_daily",
-                                                "bronze_tiktok_campaign_daily", "bronze_dv360_io_daily"))
+    bronze = sum(
+        loaded.row_count(t)
+        for t in (
+            "bronze_google_ads_campaign_daily",
+            "bronze_meta_campaign_daily",
+            "bronze_tiktok_campaign_daily",
+            "bronze_dv360_io_daily",
+        )
+    )
     assert loaded.row_count("silver_media_daily") == bronze
 
 

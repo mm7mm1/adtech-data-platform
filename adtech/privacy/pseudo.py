@@ -82,12 +82,13 @@ def merge(hits: Iterable[Span]) -> list[Span]:
             merged[-1] = (start, max(end, hit.end), members + [hit])
         else:
             merged.append((hit.start, hit.end, [hit]))
-    return [Span(start, end, max(members, key=lambda h: (h.end - h.start,
-                                                          -PRIORITY.get(h.label, 9))).label)
-            for start, end, members in merged]
+    return [
+        Span(start, end, max(members, key=lambda h: (h.end - h.start, -PRIORITY.get(h.label, 9))).label)
+        for start, end, members in merged
+    ]
 
 
 def pseudonymize(text: str, hits: Iterable[Span], token) -> str:
     for span in reversed(merge(hits)):
-        text = text[:span.start] + token(span.label, text[span.start:span.end]) + text[span.end:]
+        text = text[: span.start] + token(span.label, text[span.start : span.end]) + text[span.end :]
     return text

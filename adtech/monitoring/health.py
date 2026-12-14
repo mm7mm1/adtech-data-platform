@@ -1,0 +1,188 @@
+"""The watchdog: checks that need no failing run to fire, and the alert interface they report through.
+
+A collector that crashes logs its own ERROR. These checks catch the quiet
+failures, the ones where nothing crashed:
+
+- freshness: a table's newest *data date* fell behind (`freshness.py`);
+- stale accounts: after the retry run, accounts still carrying an older
+  `_loaded_at` in the window, i.e. skipped or held twice in one day;
+- missed runs: a scheduled run with no row in the run log at all, which is
+  what a paused scheduler or a deploy that broke the entry point look like;
+- volume: a day with far fewer rows than the days before it;
+- failed builds: models that kept yesterday's table today.
+
+In production this is its own scheduled job; each alert is one structured
+ERROR or WARNING line that a log-based alert policy turns into a notification
+(infra/terraform/monitoring.tf). Nothing here sends messages itself.
+"""
+
+from __future__ import annotations
+
+import logging
+import statistics
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import date, timedelta
+from typing import Protocol
+
+from adtech.context import NORMAL, RETRY, days_between
+from adtech.monitoring.freshness import CHECKS, FreshnessCheck, lagging_tables
+from adtech.monitoring.runlog import BUILD_LOG, RUN_LOG
+from adtech.warehouse import Warehouse
+
+log = logging.getLogger(__name__)
+
+ERROR, WARNING = "ERROR", "WARNING"
+
+ACCOUNT_TABLES = {
+    "google_ads": ("bronze_google_ads_campaign_daily", 3),
+    "meta": ("bronze_meta_campaign_daily", 3),
+    "tiktok": ("bronze_tiktok_campaign_daily", 3),
+    "dv360": ("bronze_dv360_io_daily", 3),
+    "cm360": ("bronze_cm360_conversions_daily", 7),
+}
+# What the scheduler starts every day: every collector at 07:00, the account collectors again at 10:30.
+EXPECTED_RUNS = {
+    NORMAL: ("media_plan", "fx_rates", *ACCOUNT_TABLES),
+    RETRY: tuple(ACCOUNT_TABLES),
+}
+
+
+@dataclass(frozen=True)
+class Alert:
+    severity: str
+    kind: str
+    subject: str
+    message: str
+
+    def line(self) -> str:
+        return f"[{self.kind}] {self.subject}: {self.message}"
+
+
+class AlertSink(Protocol):
+    def emit(self, alert: Alert) -> None: ...
+
+
+class LogSink:
+    """One structured line per alert; the log-based alert policy matches `event="alert"`."""
+
+    def emit(self, alert: Alert) -> None:
+        log.log(
+            logging.ERROR if alert.severity == ERROR else logging.WARNING,
+            alert.line(),
+            extra={"event": "alert", "failure_class": alert.kind},
+        )
+
+
+class MemorySink:
+    def __init__(self) -> None:
+        self.alerts: list[Alert] = []
+
+    def emit(self, alert: Alert) -> None:
+        self.alerts.append(alert)
+
+
+def stale_accounts(wh: Warehouse, today: date) -> dict[str, set[str]]:
+    """Accounts whose window rows no run of `today` rewrote. Meaningful after the retry run."""
+    stale = {}
+    for platform, (table, window) in ACCOUNT_TABLES.items():
+        start, end = today - timedelta(days=window), today - timedelta(days=1)
+        keys = wh.stale_keys(table, "account_id", start=start, end=end, today=today)
+        if keys:
+            stale[platform] = keys
+    return stale
+
+
+def missed_runs(wh: Warehouse, start: date, end: date) -> list[tuple[date, str, str]]:
+    """(day, collector, mode) the scheduler should have started and the run log has no trace of."""
+    if not wh.table_exists(RUN_LOG):
+        return [(day, c, mode) for day in days_between(start, end) for mode, cs in EXPECTED_RUNS.items() for c in cs]
+    seen = {
+        (r["run_date"], r["collector"], r["mode"])
+        for r in wh.query(
+            f"SELECT DISTINCT run_date, collector, mode FROM {RUN_LOG} "
+            "WHERE account_id IS NULL AND run_date BETWEEN ? AND ?",
+            [start, end],
+        )
+    }
+    return [
+        (day, collector, mode)
+        for day in days_between(start, end)
+        for mode, collectors in EXPECTED_RUNS.items()
+        for collector in collectors
+        if (day, collector, mode) not in seen
+    ]
+
+
+@dataclass(frozen=True)
+class VolumeDrop:
+    table: str
+    day: date
+    rows: int
+    baseline: float
+
+    def line(self) -> str:
+        return f"{self.table}: {self.rows} rows on {self.day}, against a median of {self.baseline:.0f}"
+
+
+def volume_drops(
+    wh: Warehouse, today: date, tables: Iterable[str] | None = None, *, lookback: int = 14, min_ratio: float = 0.5
+) -> list[VolumeDrop]:
+    """Yesterday's row count against the median of the `lookback` days before it.
+
+    Rows, not spend: a day's spend is still maturing for a week, while its rows
+    (one per campaign that ran) are all there from the first report.
+    """
+    drops = []
+    day = today - timedelta(days=1)
+    for table in tables or [t for t, _ in ACCOUNT_TABLES.values()]:
+        if not wh.table_exists(table):
+            continue
+        counts = {
+            r["date"]: r["n"]
+            for r in wh.query(
+                f"SELECT date, COUNT(*) AS n FROM {table} WHERE date BETWEEN ? AND ? GROUP BY 1",
+                [day - timedelta(days=lookback), day],
+            )
+        }
+        history = [counts.get(d, 0) for d in days_between(day - timedelta(days=lookback), day - timedelta(days=1))]
+        if sum(1 for n in history if n) < lookback // 2:
+            continue  # not enough history to call anything a drop
+        baseline = statistics.median(history)
+        if counts.get(day, 0) < min_ratio * baseline:
+            drops.append(VolumeDrop(table, day, counts.get(day, 0), baseline))
+    return drops
+
+
+def failed_builds(wh: Warehouse, as_of: date) -> list[dict[str, str]]:
+    """Models whose last build of the day failed and so kept an older table."""
+    if not wh.table_exists(BUILD_LOG):
+        return []
+    return wh.query(
+        f"SELECT model, reason FROM {BUILD_LOG} WHERE as_of = ? "
+        "QUALIFY ROW_NUMBER() OVER (PARTITION BY model ORDER BY _loaded_at DESC) = 1 AND status = 'failed' "
+        "ORDER BY model",
+        [as_of],
+    )
+
+
+def health_check(
+    wh: Warehouse, today: date, *, checks: Sequence[FreshnessCheck] = CHECKS, missed_days: int = 7
+) -> list[Alert]:
+    alerts = [Alert(ERROR, "freshness", lag.table, lag.line()) for lag in lagging_tables(wh, today, checks)]
+    for platform, keys in sorted(stale_accounts(wh, today).items()):
+        alerts.append(
+            Alert(
+                ERROR, "stale_accounts", platform, f"not refreshed today after the retry run: {', '.join(sorted(keys))}"
+            )
+        )
+    since = today - timedelta(days=missed_days - 1)
+    if wh.table_exists(RUN_LOG):
+        # Only from the first day the run log has, so a fresh warehouse is not a week of missed runs.
+        first = wh.scalar(f"SELECT MIN(run_date) FROM {RUN_LOG}")
+        since = max(since, first)
+        for day, collector, mode in missed_runs(wh, since, today):
+            alerts.append(Alert(ERROR, "missed_run", collector, f"no {mode} run on {day}"))
+    alerts += [Alert(WARNING, "volume", drop.table, drop.line()) for drop in volume_drops(wh, today)]
+    alerts += [Alert(ERROR, "build_failed", r["model"], r["reason"]) for r in failed_builds(wh, today)]
+    return alerts

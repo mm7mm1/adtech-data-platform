@@ -9,13 +9,15 @@ simulated day.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 
 from adtech.collectors import AccountCollector, Collector, RunSummary, build_collectors
-from adtech.context import RETRY, RunContext
-from adtech.errors import PlatformError
+from adtech.context import BACKFILL, RETRY, RunContext
+from adtech.errors import PlatformError, classify
+from adtech.logging_setup import bound
+from adtech.monitoring.runlog import record_run
 from adtech.registry import ACCOUNTS_TABLE, write_accounts
 from adtech.sources.fake_apis import FaultInjector, Platforms
 from adtech.sources.synthetic import World
@@ -23,6 +25,9 @@ from adtech.transform.runner import BuildSummary, build
 from adtech.warehouse import Warehouse
 
 log = logging.getLogger(__name__)
+
+# Silver and gold are built after the morning run and again after the retry run.
+BUILD_TIMES = (time(8, 25), time(11, 25))
 
 
 def no_sleep(_: float) -> None:
@@ -51,17 +56,75 @@ class DayResult:
         return not self.morning.failed and not self.retry.failed and all(b.ok for b in self.builds)
 
 
+def run_collector(collector: Collector, ctx: RunContext, **kwargs) -> tuple[RunSummary | None, BaseException | None]:
+    """One collector run, logged with its run id and recorded in the run log whatever happens."""
+    summary: RunSummary | None = None
+    error: BaseException | None = None
+    with bound(run_id=ctx.run_id, collector=collector.name):
+        try:
+            summary = collector.run(ctx, **kwargs)
+        except Exception as exc:
+            # Each collector is its own job in production: one failing does not stop the others.
+            error = exc
+            summary = getattr(exc, "summary", None)
+            log.error(
+                "%s failed: %s",
+                collector.name,
+                exc,
+                extra={"event": "collector_failed", "failure_class": str(classify(exc))},
+            )
+        try:
+            record_run(collector.wh, ctx, collector.name, summary, error)
+        except Exception:
+            # The data write is already committed or rolled back; a lost log line must not stop the other collectors.
+            log.exception("%s: writing the run log failed", collector.name, extra={"event": "run_log_failed"})
+    return summary, error
+
+
 def collect(collectors: list[Collector], ctx: RunContext) -> CollectResult:
     result = CollectResult()
     for collector in collectors:
         if ctx.mode == RETRY and not isinstance(collector, AccountCollector):
             continue  # snapshots and reference data have no retry run
-        try:
-            result.summaries.append(collector.run(ctx))
-        except Exception as exc:
-            # Each collector is its own function in production: one failing does not stop the others.
-            log.error("%s failed: %s", collector.name, exc)
-            result.failed[collector.name] = exc
+        summary, error = run_collector(collector, ctx)
+        if error is not None:
+            result.failed[collector.name] = error
+        elif summary is not None:
+            result.summaries.append(summary)
+    return result
+
+
+def backfill(
+    wh: Warehouse,
+    collector: AccountCollector,
+    start: date,
+    end: date,
+    *,
+    today: date,
+    chunk_days: int = 7,
+    accounts: Iterable[str] | None = None,
+    accept_empty: Iterable[str] = (),
+) -> CollectResult:
+    """Rewrite [start, end] in chunks, oldest first.
+
+    Each chunk is one windowed rewrite, so a backfill stopped halfway leaves
+    whole chunks done and the rest untouched, and running it again is safe:
+    the same chunks are rewritten with the same rows. Accounts that fail in a
+    chunk keep their rows there and are listed in the result and the run log.
+    """
+    if not start <= end < today:
+        raise ValueError(f"backfill range {start}..{end} must end before {today}")
+    result = CollectResult()
+    chunk_start = start
+    while chunk_start <= end:
+        chunk_end = min(chunk_start + timedelta(days=chunk_days - 1), end)
+        ctx = RunContext(today, BACKFILL, accept_empty=frozenset(accept_empty))
+        summary, error = run_collector(collector, ctx, window=(chunk_start, chunk_end), only=accounts)
+        if error is not None:
+            result.failed[f"{collector.name} {chunk_start}..{chunk_end}"] = error
+        elif summary is not None:
+            result.summaries.append(summary)
+        chunk_start = chunk_end + timedelta(days=1)
     return result
 
 
@@ -93,16 +156,18 @@ def run_day(
     day: date,
     *,
     faults: FaultInjector | None = None,
+    retry_faults: FaultInjector | None = None,
     build_models: bool = True,
     sleep: Callable[[float], None] = no_sleep,
 ) -> DayResult:
+    """One scheduled day. `faults` script the morning run; the retry run sees `retry_faults`, clean by default."""
     morning_ctx, retry_ctx = RunContext(day), RunContext(day, RETRY)
     ensure_registry(wh, world, morning_ctx)
     morning = collect(build_collectors(wh, Platforms.fake(world, day, faults), sleep=sleep), morning_ctx)
-    builds = [build(wh, day)] if build_models else []
-    retry = collect(build_collectors(wh, Platforms.fake(world, day), sleep=sleep), retry_ctx)
+    builds = [build(wh, day, built_at=datetime.combine(day, BUILD_TIMES[0]))] if build_models else []
+    retry = collect(build_collectors(wh, Platforms.fake(world, day, retry_faults), sleep=sleep), retry_ctx)
     if build_models and retry.summaries and any(s.written for s in retry.summaries):
-        builds.append(build(wh, day))
+        builds.append(build(wh, day, built_at=datetime.combine(day, BUILD_TIMES[1])))
     return DayResult(day, morning, retry, builds)
 
 
@@ -115,15 +180,20 @@ def simulate(
     with_incident: bool = True,
     sleep: Callable[[float], None] = no_sleep,
     on_day: Callable[[date, bool], None] | None = None,
+    skip: Iterable[date] = (),
 ) -> list[DayResult]:
-    """Replay `days` days of scheduled runs ending on `today`.
+    """Replay `days` days of scheduled runs ending on `today`; the days in `skip` never ran.
 
-    Silver and gold are full rebuilds, so they are built on the last day only:
-    building them every day would end in the same tables.
+    Silver and gold are built on the last day only. The replay builds history
+    for the collectors; building the models every day would cost time and end
+    in the same tables, since their first build on a warehouse is a full one.
     """
     results = []
+    skipped = set(skip)
     for offset in range(days - 1, -1, -1):
         day = today - timedelta(days=offset)
+        if day in skipped:
+            continue
         last = offset == 0
         if on_day:
             on_day(day, last)

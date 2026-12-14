@@ -53,3 +53,20 @@ def test_demo_command_runs_end_to_end(tmp_path, capsys):
     out = capsys.readouterr().out
     assert code == 0
     assert "skipped: " in out and "Pacing of the" in out and "Spend outside the plan" in out
+
+
+def test_the_watchdog_flags_a_volume_drop(wh, world):
+    from adtech.monitoring.health import volume_drops
+
+    simulate(wh, world, today=TODAY, days=20, with_incident=False)
+    assert volume_drops(wh, TODAY) == []
+    wh.execute("DELETE FROM bronze_meta_campaign_daily WHERE date = ? AND account_id <> ?", [date(2026, 10, 19), "x"])
+    drops = volume_drops(wh, TODAY)
+    assert [d.table for d in drops] == ["bronze_meta_campaign_daily"] and drops[0].rows == 0
+
+
+def test_a_clean_day_raises_no_alert(wh, world):
+    from adtech.monitoring.health import health_check
+
+    simulate(wh, world, today=TODAY, days=10, with_incident=False)
+    assert health_check(wh, TODAY) == []

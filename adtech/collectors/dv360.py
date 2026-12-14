@@ -10,7 +10,7 @@ from typing import Any
 
 from adtech.collectors.base import AccountCollector
 from adtech.collectors.contract import check_header
-from adtech.errors import ConfigError, PlatformError
+from adtech.errors import ConfigError, ContractError, PlatformError
 from adtech.registry import Account
 
 SCHEMA = {
@@ -46,6 +46,8 @@ def parse_report(text: str, account_id: str, drift: set[str] | None = None) -> l
     for record in reader:
         if not any(record):
             break  # the blank line before "Report Time:" and the rest of the footer
+        if len(record) < len(header):
+            raise ContractError("dv360", f"short row {record!r} (truncated file)")
         if not record[index["date"]]:
             continue  # totals
         rows.append(
@@ -60,6 +62,9 @@ def parse_report(text: str, account_id: str, drift: set[str] | None = None) -> l
                 "revenue": Decimal(record[index["revenue"]]),
             }
         )
+    else:
+        # No footer: the download was cut, and the rows it lost would be deleted by the rewrite.
+        raise ContractError("dv360", "report ends before its footer (truncated file)")
     return rows
 
 

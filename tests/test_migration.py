@@ -55,6 +55,18 @@ def test_tolerance_separates_noise_from_differences(pair_wh):
     assert (report.within_tolerance["amount"], report.mismatched["amount"]) == (1, 1)
 
 
+def test_a_value_against_null_is_a_difference(pair_wh):
+    # A day large enough that the drift check alone would let 250 slip through.
+    load(pair_wh, [(D1, 1, 1_000_000.0), (D1, 2, "NULL")], [(D1, 1, 1_000_000.0), (D1, 2, 250)])
+    report = reconcile_pair(pair_wh, pair(), D1, D1, max_daily_drift_pct=0.1)
+    assert report.mismatched["amount"] == 1 and report.status == "FAIL"
+
+
+def test_null_on_both_sides_matches(pair_wh):
+    load(pair_wh, [(D1, 1, "NULL")], [(D1, 1, "NULL")])
+    assert reconcile_pair(pair_wh, pair(), D1, D1, max_daily_drift_pct=0.1).mismatched["amount"] == 0
+
+
 def test_relative_tolerance_scales_with_the_value(pair_wh):
     load(pair_wh, [(D1, 1, 10_000.0)], [(D1, 1, 10_000.5)])
     loose = reconcile_pair(pair_wh, pair(abs_tol=0, rel_tol=0.0001), D1, D1, max_daily_drift_pct=100)

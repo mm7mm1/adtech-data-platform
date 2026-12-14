@@ -47,7 +47,7 @@ CONTRACT = Contract(
 # Graph API error codes: 190 is an invalid or expired token, 10 and 200-299 are permissions;
 # 4, 17, 32 and 613 are rate limits; 1 and 2 are temporary errors on Meta's side.
 AUTH_CODES = {10, 102, 190, *range(200, 300)}
-RATE_LIMIT_CODES = {4, 17, 32, 613, 80004}
+RATE_LIMIT_CODES = {4, 17, 32, 613, 80000, 80004}  # 80000: Ads Insights business-use-case limit
 TRANSIENT_CODES = {1, 2}
 
 

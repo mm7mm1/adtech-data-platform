@@ -47,6 +47,8 @@ def parse_report(text: str, account_id: str, drift: set[str] | None = None) -> l
     for record in reader:
         if record and record[0] == "Grand Total:":
             break
+        if not record:
+            continue
         rows.append(
             {
                 "date": date.fromisoformat(record[index["date"]]),
@@ -58,6 +60,10 @@ def parse_report(text: str, account_id: str, drift: set[str] | None = None) -> l
                 "view_through": float(record[index["view_through"]]),
             }
         )
+    else:
+        # A download cut at a line boundary still parses; without the totals line the missing
+        # campaigns would be deleted by the window rewrite.
+        raise ContractError("cm360", "report ends before its 'Grand Total:' line (truncated file)")
     return rows
 
 

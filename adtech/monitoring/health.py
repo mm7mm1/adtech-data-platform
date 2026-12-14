@@ -4,8 +4,12 @@ A collector that crashes logs its own ERROR. These checks catch the quiet
 failures, the ones where nothing crashed:
 
 - freshness: a table's newest *data date* fell behind (`freshness.py`);
-- stale accounts: after the retry run, accounts still carrying an older
-  `_loaded_at` in the window, i.e. skipped or held twice in one day;
+- stale accounts: after the retry run, active accounts still carrying an older
+  `_loaded_at` in the window, or whose latest outcome today in the run log was
+  skipped or held;
+- silent accounts: active accounts that delivered in the two weeks before the
+  window and have no row in it, which is what an empty answer looks like once
+  the held dates have left the window;
 - missed runs: a scheduled run with no row in the run log at all, which is
   what a paused scheduler or a deploy that broke the entry point look like;
 - volume: a day with far fewer rows than the days before it;
@@ -27,7 +31,8 @@ from typing import Protocol
 
 from adtech.context import NORMAL, RETRY, days_between
 from adtech.monitoring.freshness import CHECKS, FreshnessCheck, lagging_tables
-from adtech.monitoring.runlog import BUILD_LOG, RUN_LOG
+from adtech.monitoring.runlog import BUILD_LOG, RUN_LOG, unresolved_accounts
+from adtech.registry import active_accounts
 from adtech.warehouse import Warehouse
 
 log = logging.getLogger(__name__)
@@ -83,14 +88,42 @@ class MemorySink:
 
 
 def stale_accounts(wh: Warehouse, today: date) -> dict[str, set[str]]:
-    """Accounts whose window rows no run of `today` rewrote. Meaningful after the retry run."""
+    """Active accounts that no run of `today` rewrote. Meaningful after the retry run.
+
+    A deactivated account's old rows stay in the window for days and no run refetches them, so
+    only active accounts count.
+    """
     stale = {}
     for platform, (table, window) in ACCOUNT_TABLES.items():
         start, end = today - timedelta(days=window), today - timedelta(days=1)
         keys = wh.stale_keys(table, "account_id", start=start, end=end, today=today)
+        keys |= unresolved_accounts(wh, platform, today)
+        keys &= {a.account_id for a in active_accounts(wh, platform)}
         if keys:
             stale[platform] = keys
     return stale
+
+
+def silent_accounts(wh: Warehouse, today: date, *, lookback: int = 14) -> dict[str, dict[str, date]]:
+    """Active accounts with rows in the `lookback` days before the window and none in it.
+
+    The empty-answer hold compares a response with the rows the window holds; once an account has
+    answered empty for longer than the window there is nothing left to compare, and it would go
+    quiet. This is the signal that stays: a WARNING, since a paused account looks the same.
+    """
+    silent: dict[str, dict[str, date]] = {}
+    for platform, (table, window) in ACCOUNT_TABLES.items():
+        if not wh.table_exists(table):
+            continue
+        start = today - timedelta(days=window)
+        rows = wh.con.execute(
+            f"SELECT account_id, MAX(date) FROM {table} WHERE date >= ? GROUP BY 1 HAVING MAX(date) < ?",
+            [start - timedelta(days=lookback), start],
+        ).fetchall()
+        active = {a.account_id for a in active_accounts(wh, platform)}
+        if quiet := {account: last for account, last in rows if account in active}:
+            silent[platform] = quiet
+    return silent
 
 
 def missed_runs(wh: Warehouse, start: date, end: date) -> list[tuple[date, str, str]]:
@@ -183,6 +216,9 @@ def health_check(
         since = max(since, first)
         for day, collector, mode in missed_runs(wh, since, today):
             alerts.append(Alert(ERROR, "missed_run", collector, f"no {mode} run on {day}"))
+    for platform, quiet in sorted(silent_accounts(wh, today).items()):
+        listed = ", ".join(f"{account} (last data {last})" for account, last in sorted(quiet.items()))
+        alerts.append(Alert(WARNING, "silent_accounts", platform, f"active, but no rows in the window: {listed}"))
     alerts += [Alert(WARNING, "volume", drop.table, drop.line()) for drop in volume_drops(wh, today)]
     alerts += [Alert(ERROR, "build_failed", r["model"], r["reason"]) for r in failed_builds(wh, today)]
     return alerts

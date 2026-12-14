@@ -5,7 +5,8 @@ import pytest
 
 from adtech.collectors import cm360, dv360, google_ads, meta, tiktok
 from adtech.collectors.media_plan import PlanError, parse_plan
-from adtech.errors import PlatformError
+from adtech.errors import ContractError, PlatformError
+from adtech.registry import Account
 from adtech.sources.fake_apis import SheetsApi
 
 
@@ -176,3 +177,43 @@ def test_plan_with_bad_rows_fails_whole_and_names_them():
 def test_plan_without_a_column_is_rejected():
     with pytest.raises(PlanError, match="Budget, USD"):
         parse_plan([[h for h in HEADER if h != "Budget, USD"]])
+
+
+def test_a_truncated_dv360_report_is_rejected():
+    head = DV360_REPORT.split("\n\n")[0]  # data rows only: the footer never arrived
+    with pytest.raises(ContractError, match="truncated"):
+        dv360.parse_report(head.rsplit("\n", 1)[0], "7001")
+
+
+def test_a_truncated_cm360_report_is_rejected():
+    cut = CM360_REPORT.split("Grand Total:")[0]
+    with pytest.raises(ContractError, match="truncated"):
+        cm360.parse_report(cut, "5001")
+
+
+class _PageOneForever:
+    """A TikTok API that ignores `page` and serves page 1 of 3 every time."""
+
+    def integrated_report(self, advertiser_id, start, end, page=1):
+        items = [
+            {
+                "dimensions": {"campaign_id": c, "stat_time_day": "2026-12-01 00:00:00"},
+                "metrics": {
+                    "campaign_name": c,
+                    "currency": "USD",
+                    "spend": "1.00",
+                    "impressions": "10",
+                    "clicks": "1",
+                    "conversion": "0",
+                },
+            }
+            for c in ("c1", "c2")
+        ]
+        return {"code": 0, "data": {"list": items, "page_info": {"total_page": 3, "total_number": 6}}}
+
+
+def test_tiktok_pages_that_never_advance_break_the_contract():
+    collector = tiktok.TikTokCollector(None, _PageOneForever(), sleep=lambda s: None)
+    account = Account("tiktok", "a", "a", "x", "x")
+    with pytest.raises(ContractError, match="page 2 repeats"):
+        collector.fetch_account(account, date(2026, 12, 1), date(2026, 12, 1))

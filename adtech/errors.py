@@ -7,6 +7,7 @@ import random
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from decimal import InvalidOperation
 from enum import StrEnum
 from typing import TypeVar
 
@@ -124,8 +125,9 @@ def classify(exc: BaseException) -> FailureClass:
         return FailureClass.CONFIG
     if isinstance(exc, (ConnectionError, TimeoutError)):
         return FailureClass.TRANSIENT
-    if isinstance(exc, (KeyError, TypeError, ValueError)):
-        # Raised while parsing a response: a field is gone or holds something else.
+    if isinstance(exc, (KeyError, TypeError, ValueError, InvalidOperation)):
+        # Raised while parsing a response: a field is gone or holds something else. A bug in our
+        # own code raises the same types; the traceback in the log tells the two apart.
         return FailureClass.CONTRACT
     return FailureClass.UNKNOWN
 
@@ -154,8 +156,9 @@ class RetryPolicy:
     The n-th wait is `base_delay * multiplier**n`, capped at `max_delay`, then scaled by a random
     factor in [1 - jitter, 1]: accounts that failed together on a rate limit do not come back in
     the same second. A server's `retry_after` is a floor for the wait. A wait that would run past
-    `budget` is not taken: the call fails now, and the retry run picks the account up later,
-    instead of the job hitting its timeout halfway through the other accounts.
+    `budget` is not taken: the call fails now, and the retry run picks the account up later.
+    The budget is per call, waits included, but not the time a call itself takes (polling a
+    report counts as one call); the job timeout bounds the run as a whole.
     """
 
     attempts: int = 3

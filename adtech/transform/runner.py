@@ -191,11 +191,18 @@ def incremental_since(wh: Warehouse, model: Model, as_of: date) -> date | None:
         return None
     if not wh.table_exists(BUILD_LOG):
         return None
-    last_built = wh.scalar(
-        f"SELECT MAX(_loaded_at) FROM {BUILD_LOG} WHERE model = ? AND status = 'built'", [model.name]
+    last = wh.query(
+        f"SELECT _loaded_at, inputs FROM {BUILD_LOG} WHERE model = ? AND status = 'built' "
+        f"ORDER BY _loaded_at DESC LIMIT 1",
+        [model.name],
     )
-    if last_built is None:
+    if not last:
         return None
+    # A registry edit (an account moved to another advertiser) changes rows of any age, which no
+    # collector window describes: only a full rebuild applies it.
+    if last[0]["inputs"] != inputs_fingerprint(wh, model):
+        return None
+    last_built = last[0]["_loaded_at"]
     placeholders = ", ".join(["?"] * len(spec.collectors))
     earliest = wh.scalar(
         f"SELECT MIN(window_start) FROM {RUN_LOG} WHERE account_id IS NULL AND status IN ('succeeded', 'partial') "
@@ -204,6 +211,21 @@ def incremental_since(wh: Warehouse, model: Model, as_of: date) -> date | None:
     )
     since = as_of - timedelta(days=spec.lookback_days)
     return min(since, earliest) if earliest else since
+
+
+def inputs_fingerprint(wh: Warehouse, model: Model) -> str | None:
+    """A hash of the model's config_* tables, which change without any collector run."""
+    tables = sorted(s for s in model.sources if s.startswith("config_") and wh.table_exists(s))
+    if not tables:
+        return None
+    parts = [
+        wh.scalar(
+            f"SELECT md5(string_agg(CAST(t AS VARCHAR), '|' ORDER BY CAST(t AS VARCHAR))) "
+            f"FROM (SELECT * EXCLUDE (_loaded_at) FROM {table}) AS t"
+        )
+        for table in tables
+    ]
+    return "/".join(str(p) for p in parts)
 
 
 def merge_sql(model: Model, target: str, staging: str, columns: Sequence[str], since: date) -> str:
@@ -249,6 +271,11 @@ def build(
     validate_registry(models)
     selected = with_upstream(only, models) if only else list(models)
     built_at = built_at or datetime.combine(as_of, time(8, 25))
+    # Two builds with one stamp leave "the latest build" undefined for the watchdog and for the
+    # next incremental window, so a build never takes a stamp at or before the last one.
+    last_build = wh.last_loaded(BUILD_LOG)
+    if last_build is not None and last_build >= built_at:
+        built_at = last_build + timedelta(seconds=1)
     summary = BuildSummary(run_id=run_id or f"{built_at:%Y%m%dT%H%M}-build-{secrets.token_hex(3)}")
     for source in sorted({s for m in selected for s in m.sources if s.startswith("bronze_")}):
         last = wh.last_loaded(source)
@@ -275,7 +302,9 @@ def build(
                         wh.execute(f"DROP TABLE {staging}")
                     summary.since[model.name] = since
                 summary.built.append(model.name)
-                log_rows.append(_log_row(summary.run_id, as_of, model.name, "built", rows, None))
+                log_rows.append(
+                    _log_row(summary.run_id, as_of, model.name, "built", rows, None, inputs_fingerprint(wh, model))
+                )
             except Exception as exc:
                 wh.execute(f"DROP TABLE IF EXISTS {staging}")
                 summary.failed[model.name] = exc
@@ -292,5 +321,15 @@ def build(
     return summary
 
 
-def _log_row(run_id: str, as_of: date, model: str, status: str, rows: int, reason: str | None) -> dict:
-    return {"run_id": run_id, "as_of": as_of, "model": model, "status": status, "rows": rows, "reason": reason}
+def _log_row(
+    run_id: str, as_of: date, model: str, status: str, rows: int, reason: str | None, inputs: str | None = None
+) -> dict:
+    return {
+        "run_id": run_id,
+        "as_of": as_of,
+        "model": model,
+        "status": status,
+        "rows": rows,
+        "reason": reason,
+        "inputs": inputs,
+    }

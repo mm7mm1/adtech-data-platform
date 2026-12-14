@@ -32,6 +32,7 @@ why the runbook for a missed run ends with a backfill, not with the next run.
 
 ```python
 from adtech.scenarios import SCENARIOS
-result = SCENARIOS[4]()   # scenario 5
+
+result = SCENARIOS[4]()  # scenario 5
 print(result.passed, [(c, ok) for c, ok in result.checks])
 ```

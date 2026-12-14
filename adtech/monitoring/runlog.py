@@ -11,13 +11,15 @@ in the `ops` dataset.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import datetime
-from typing import Any
+from datetime import date, datetime
+from typing import TYPE_CHECKING, Any
 
-from adtech.collectors.base import RunSummary
-from adtech.context import RunContext
+from adtech.context import NORMAL, RETRY, RunContext
 from adtech.errors import classify
-from adtech.warehouse import Warehouse
+from adtech.warehouse import LOADED_AT, Warehouse
+
+if TYPE_CHECKING:  # the collector run loop reads this module, so no runtime import back
+    from adtech.collectors.base import RunSummary
 
 RUN_LOG = "ops_run_log"
 RUN_LOG_SCHEMA = {
@@ -44,6 +46,8 @@ BUILD_LOG_SCHEMA = {
     "status": "VARCHAR",
     "rows": "BIGINT",
     "reason": "VARCHAR",
+    # Fingerprint of the model's config_* inputs; a change forces the next incremental model to rebuild whole.
+    "inputs": "VARCHAR",
 }
 
 # Run-level statuses.
@@ -109,3 +113,21 @@ def record_run(
 
 def record_build(wh: Warehouse, rows: Iterable[dict[str, Any]], *, loaded_at: datetime) -> None:
     wh.append(BUILD_LOG, BUILD_LOG_SCHEMA, rows, loaded_at=loaded_at)
+
+
+def unresolved_accounts(wh: Warehouse, collector: str, today: date) -> set[str]:
+    """Accounts whose latest scheduled outcome today was not a write: skipped, held or not written.
+
+    `Warehouse.stale_keys` sees only accounts with rows in the window. An account that fails before
+    its first row lands there (a new account, or one failing for longer than the window) has
+    nothing to look stale, so the retry run and the watchdog read this as well.
+    """
+    if not wh.table_exists(RUN_LOG):
+        return set()
+    rows = wh.con.execute(
+        f"SELECT account_id, status FROM {RUN_LOG} "
+        f"WHERE collector = ? AND run_date = ? AND mode IN (?, ?) AND account_id IS NOT NULL "
+        f"QUALIFY ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY {LOADED_AT} DESC) = 1",
+        [collector, today, NORMAL, RETRY],
+    ).fetchall()
+    return {account for account, status in rows if status not in ("written", "accepted_empty")}

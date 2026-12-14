@@ -15,8 +15,10 @@ Failure semantics (docs/failure-scenarios.md has the reasoning and the tests):
 - the run fails loudly, table untouched, when there is nothing trustworthy to
   write: no accounts configured, every account failed, or a normal run that
   found no rows at all;
-- a retry run refetches only the accounts whose rows in the window were not
-  rewritten today, which is exactly what the morning run skipped or held.
+- a retry run refetches only the accounts not rewritten today: those whose
+  rows in the window carry an older `_loaded_at`, and those the run log says
+  were skipped or held today, which covers an account with no rows in the
+  window yet (new, or failing for longer than the window).
 
 Every account's outcome is kept in the summary, which the pipeline writes to
 the run log (`ops_run_log`).
@@ -46,6 +48,7 @@ from adtech.errors import (
     classify,
     describe_failures,
 )
+from adtech.monitoring.runlog import unresolved_accounts
 from adtech.registry import Account, active_accounts
 from adtech.warehouse import Schema, Warehouse
 
@@ -183,6 +186,7 @@ class AccountCollector(Collector):
             accounts = [a for a in accounts if a.account_id in wanted]
         if ctx.mode == RETRY:
             stale = self.wh.stale_keys(self.table, self.key_column, start=start, end=end, today=ctx.today)
+            stale |= unresolved_accounts(self.wh, self.name, ctx.today)
             accounts = [a for a in accounts if a.account_id in stale]
             if not accounts:
                 log.info("%s [retry]: nothing stale in %s..%s", self.name, start, end)

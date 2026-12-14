@@ -154,7 +154,10 @@ def _compared(pair: TablePair, start: date, end: date) -> str:
         diff = f"ABS(CAST(lk.{m.column} AS DOUBLE) - CAST(tk.{m.column} AS DOUBLE))"
         limit = f"GREATEST({m.abs_tolerance}, {m.rel_tolerance} * ABS(CAST(lk.{m.column} AS DOUBLE)))"
         both = "lk.n IS NOT NULL AND tk.n IS NOT NULL"
-        flags.append(f"({both} AND {diff} > {limit}) AS bad_{m.column}")
+        # A value on one side and NULL on the other is a difference; the arithmetic alone would
+        # yield NULL and let the key pass.
+        one_null = f"((lk.{m.column} IS NULL) <> (tk.{m.column} IS NULL))"
+        flags.append(f"({both} AND ({one_null} OR {diff} > {limit})) AS bad_{m.column}")
         flags.append(f"({both} AND {diff} > 0 AND {diff} <= {limit}) AS near_{m.column}")
     return (
         f"WITH {_sides(pair, start, end)},\n"

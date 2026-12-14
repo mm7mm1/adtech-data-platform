@@ -2,8 +2,9 @@
 -- media-plan line the campaign belongs to. The link to the plan exists only in
 -- the campaign name (<ADV>_<YYYY>Q<N>_<Objective>_PL####), so a campaign named
 -- off-convention gets no plan line here and shows up in gold_unmapped_spend.
--- Money stays DECIMAL(18,6) (BigQuery: NUMERIC) through silver and gold and is
--- rounded only where people read it, so totals add up to the cent across models.
+-- Money is stored as DECIMAL(18,6) (BigQuery: NUMERIC) through silver and gold and
+-- rounded only where people read it, so totals add up across models. DuckDB divides
+-- DECIMAL by DECIMAL in DOUBLE before the cast back; BigQuery keeps NUMERIC throughout.
 WITH platform_rows AS (
     SELECT date, 'google_ads' AS platform, account_id, campaign_id, campaign_name,
            currency, impressions, clicks, cost, CAST(conversions AS BIGINT) AS platform_conversions

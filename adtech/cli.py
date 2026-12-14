@@ -37,6 +37,16 @@ from adtech.warehouse import Warehouse
 
 # The synthetic world runs September to December 2026; this day is mid-flight for most lines.
 DEMO_TODAY = date(2026, 12, 1)
+# The migration demo reconciles the two weeks before this day.
+MIGRATION_TODAY = date(2026, 11, 15)
+
+
+def default_today(command: str) -> date:
+    # Deployed jobs set ADTECH_CLOCK=system so the schedule processes the real date (in the TZ the
+    # job sets); local runs stay on the synthetic calendar so every demo is reproducible.
+    if command == "migration-demo":
+        return MIGRATION_TODAY
+    return date.today() if os.environ.get("ADTECH_CLOCK") == "system" else DEMO_TODAY
 
 
 def _table(rows: list[dict[str, Any]], columns: list[tuple[str, str, str]]) -> str:
@@ -334,7 +344,10 @@ def parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", default="adtech.duckdb", help="DuckDB file (default: %(default)s)")
     common.add_argument(
-        "--today", type=date.fromisoformat, default=DEMO_TODAY, help="the day the runs run on (default: %(default)s)"
+        "--today",
+        type=date.fromisoformat,
+        default=None,
+        help=f"the day the runs run on (default: {DEMO_TODAY}; the real date with ADTECH_CLOCK=system)",
     )
     common.add_argument("--seed", type=int, default=7)
     common.add_argument("--advertisers", type=int, default=5)
@@ -351,7 +364,7 @@ def parser() -> argparse.ArgumentParser:
     mig = sub.add_parser("migration-demo", parents=[common], help="reconcile a legacy warehouse against the new one")
     mig.add_argument("--clean", action="store_true", help="no injected defects: the cut-over should be ready")
     mig.add_argument("--report", type=Path, help="also write the reconciliation as JSON to this file")
-    mig.set_defaults(func=cmd_migration_demo, today=date(2026, 11, 15))
+    mig.set_defaults(func=cmd_migration_demo)
     c = sub.add_parser("collect", parents=[common], help="run the collectors once")
     c.add_argument("--mode", choices=[NORMAL, RETRY], default=NORMAL)
     c.add_argument("--only", nargs="+", metavar="COLLECTOR")
@@ -388,6 +401,8 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    if args.today is None:
+        args.today = default_today(args.command)
     setup_logging(json_lines=args.json_logs)
     return args.func(args)
 

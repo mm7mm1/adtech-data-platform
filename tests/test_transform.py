@@ -38,7 +38,7 @@ def test_every_dollar_is_either_in_a_plan_line_or_in_unmapped_spend(loaded):
     silver = loaded.scalar("SELECT SUM(cost_usd) FROM silver_media_daily")
     planned = loaded.scalar("SELECT SUM(cost_usd) FROM gold_plan_line_daily")
     unmapped = loaded.scalar("SELECT SUM(cost_usd) FROM gold_unmapped_spend")
-    assert planned + unmapped == silver  # exact to the micro-dollar: money is DECIMAL end to end
+    assert planned + unmapped == silver  # exact: every model stores money as DECIMAL
     assert unmapped > 0
 
 

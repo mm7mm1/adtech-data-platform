@@ -8,7 +8,7 @@ from typing import Any
 
 from adtech.collectors.base import AccountCollector
 from adtech.collectors.contract import Contract, PageGuard
-from adtech.errors import FailureClass, PlatformError
+from adtech.errors import ContractError, FailureClass, PlatformError
 from adtech.registry import Account
 
 SCHEMA = {
@@ -77,13 +77,25 @@ class TikTokCollector(AccountCollector):
 
     def fetch_account(self, account: Account, start: date, end: date) -> list[dict[str, Any]]:
         rows, page, guard = [], 1, PageGuard(self.name)
+        # Page numbers never repeat, so PageGuard cannot see an API that ignores `page` and serves
+        # page 1 again: the dedupe would drop the copies and the window rewrite would delete every
+        # campaign on the pages never served. A repeated page and a short total both fail instead.
+        served: set[tuple[str, ...]] = set()
         while True:
             data = check_response(
                 self.api.integrated_report(account.account_id, start.isoformat(), end.isoformat(), page=page)
             )
             self.check_contract(CONTRACT, data["list"])
-            rows += [parse_row(item, account.account_id) for item in data["list"]]
+            parsed = [parse_row(item, account.account_id) for item in data["list"]]
+            keys = tuple(sorted(str([r[k] for k in self.natural_key]) for r in parsed))
+            if keys and keys in served:
+                raise ContractError(self.name, f"page {page} repeats an earlier page")
+            served.add(keys)
+            rows += parsed
             if page >= data["page_info"]["total_page"]:
+                expected = data["page_info"]["total_number"]
+                if len(rows) != expected:
+                    raise ContractError(self.name, f"report promised {expected} rows, pages held {len(rows)}")
                 return rows
             page += 1
             guard.next(page)

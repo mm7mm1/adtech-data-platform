@@ -10,29 +10,50 @@ outlives the container. What still stands in the way:
 
 - the collectors call the synthetic APIs, so the datasets would fill with
   synthetic data (there are no real API clients yet);
-- the default `collectors` map deploys two of the seven collectors, while the
-  watchdog expects all seven and their retry runs, so it would report missed
-  runs every day;
 - the account registry (`config.platform_accounts`) must be seeded once by
   someone who may write the `config` dataset (`adtech seed-registry --warehouse
   bigquery --project <id>`); the collectors may only read it, and `collect`
   never writes it on BigQuery;
-- the adapter has not run against BigQuery: its tests use a mocked client.
+- the adapter has not run against BigQuery. Its tests use a recording fake
+  client and a DuckDB-backed emulator of the client; the suite that would run
+  it on BigQuery (`tests/integration/test_bigquery_live.py`) exists but has not
+  been run.
+
+## Configurations it refuses
+
+A deployment that cannot work fails at `terraform plan`, or at the start of a
+job, instead of running half a pipeline:
+
+| Check | Where | Refuses |
+|---|---|---|
+| `region` | variable validation | a zone or a multi-region |
+| `bigquery_location` | variable validation | anything but `US`, `EU` or a region |
+| location holds region | `terraform_data.deployment_checks` precondition | datasets in another geography than the jobs (`EU` with `us-central1`, say) |
+| secrets exist | same precondition | a collector that references a secret `var.secrets` does not create |
+| `max_bytes_billed` | variable validation | below 10 MiB (every query would fail) or above 1 TiB |
+| `collector_image` | variable validation | an image without a tag or digest |
+| `collectors` | variable validation | a name the CLI does not know |
+| job `env` | `modules/collector_job` variable validation | a job without `ADTECH_WAREHOUSE=bigquery`, a project and a location |
+| DuckDB on Cloud Run | the CLI (`adtech/cli.py`) | any command with the DuckDB warehouse when `CLOUD_RUN_JOB` or `K_SERVICE` is set (exit 2) |
+| datasets | the CLI, before the first write | a missing dataset, or one in another location than `ADTECH_BQ_LOCATION` (exit 2) |
+
+The last two run in the container, so they also catch a job created by hand.
 
 ## What it describes
 
 | File | Resources |
 |---|---|
-| `bigquery.tf` | One dataset per layer (`config`, `bronze`, `silver`, `gold`, `ops`); two representative tables: `bronze.meta_campaign_daily` (day-partitioned on `date`, clustered on `account_id, campaign_id`, partition filter required) and `ops.run_log` (partitioned on `run_date`, clustered on `collector, status`, 400-day partition expiration) |
+| `bigquery.tf` | One dataset per layer (`config`, `bronze`, `silver`, `gold`, `ops`); two representative tables: `bronze.meta_campaign_daily` (day-partitioned on `date`, clustered on `account_id, campaign_id`, partition filter required) and `ops.run_log` (partitioned on `run_date`, clustered on `collector, status`, 400-day partition expiration). Both ignore later schema changes: the writer adds new source columns as nullable, and an apply must not drop them. The other tables are created by the jobs on first write with the same layout rules |
 | `storage.tf` | The raw-response bucket: uniform access, public access prevented, objects deleted after `raw_file_retention_days` |
 | `secrets.tf` | Secret Manager containers only; versions (the tokens) are added outside Terraform so they never enter state |
 | `iam.tf` | Three service accounts and their grants (below) |
-| `main.tf`, `modules/collector_job` | One Cloud Run job per collector plus `build-models`; Cloud Scheduler entries that start them with argument overrides |
+| `main.tf`, `modules/collector_job` | One Cloud Run job per collector (all seven by default) plus `build-models`; Cloud Scheduler entries that start them with argument overrides; the cross-variable checks |
 | `monitoring.tf` | A log-based metric and alert policy on the pipeline's ERROR events, an alert on failed Cloud Run executions (crashes, OOM kills and timeouts write no pipeline log line), an optional email channel and an optional billing budget |
 
 Schedules follow `adtech/context.py` and `adtech/pipeline.py`: collectors at
-07:00 and their retry run at 10:30, the build at 08:25 and 11:25, the watchdog
-(`adtech health`) at 12:00, all in `var.time_zone`.
+07:00 and their retry run at 10:30 (not for `media_plan` and `fx_rates`, which
+have no retry run), the build at 08:25 and 11:25, the watchdog (`adtech
+health`) at 12:00, all in `var.time_zone`.
 
 ## Least privilege
 
@@ -79,7 +100,9 @@ Not run by this repository. In order:
 5. `terraform apply dev.tfplan`.
 6. Add secret versions outside Terraform, for example:
    `printf '%s' "$TOKEN" | gcloud secrets versions add meta-access-token --data-file=-`
-7. Seed the account registry once, as a person allowed to write `config`:
+7. Seed the account registry once, as a person allowed to write `config`
+   (Terraform has created the datasets; `adtech init-warehouse` is only for a
+   dev project without this stack):
    `adtech seed-registry --warehouse bigquery --project <id>`
 8. Run one job by hand before trusting the schedule:
    `gcloud run jobs execute collect-meta --region us-central1 --args=collect,--only,meta,--mode,retry,--json-logs`
@@ -100,7 +123,7 @@ What the jobs do in BigQuery, and the grants it relies on:
 
 | Job | Writes | Reads |
 |---|---|---|
-| `collect-*` | `bronze.<table>` (created on first write: day-partitioned on `date`, clustered on the account, partition filter required); `ops.load_bronze_<table>`, a load table dropped after each write; `ops.run_log` (load jobs, `WRITE_APPEND`) | `config.platform_accounts`, `ops.run_log` |
+| `collect-*` | `bronze.<table>` (created on first write: day-partitioned on `date`, clustered on the account, partition filter required); `ops.load_bronze_<table>_<token>`, a load table of that write alone, dropped after it and set to expire after a day in case the job dies first; `ops.run_log` (load jobs, `WRITE_APPEND`) | `config.platform_accounts`, `ops.run_log` |
 | `build-models` (`build`) | `silver.*`, `gold.*` and their `_stg_*` staging tables (CTAS, copy jobs, MERGE); `ops.build_log` | `config`, `bronze`, `silver`, `ops` |
 | `build-models` (`health`) | nothing | `bronze` (and its `INFORMATION_SCHEMA.PARTITIONS`), `config`, `ops` |
 
@@ -108,7 +131,9 @@ These fit the grants below: the collector edits `bronze` and `ops` and reads
 `config`; the transform account reads `config` and `bronze` and edits `silver`,
 `gold` and `ops`; both run jobs with `roles/bigquery.jobUser`. Every job is
 labelled `step` (`collector`, `build`, `watchdog`) and `model` (the collector or
-model), which `sql/bigquery/monitoring/cost_by_step.sql` groups by. The
+model), which `sql/bigquery/monitoring/cost_by_step.sql` groups by. Before
+writing, each command reads the metadata of the datasets it uses
+(`bigquery.datasets.get`, part of both dataset roles). The
 collectors still do not read `META_ACCESS_TOKEN` or `RAW_BUCKET`, so the secret
 and the bucket are unused.
 
@@ -119,8 +144,8 @@ tiers are per billing account or project as Google defines them.
 
 | Item | Usage assumption | Estimate |
 |---|---|---|
-| Cloud Scheduler | 7 jobs (2 collectors x 2 schedules + 3 build/health); 3 free per billing account; $0.10 per job per 31 days | about $0.40 |
-| Cloud Run jobs | 7 executions a day, each up to 5 min at 1 vCPU / 0.5 GiB: about 65,000 vCPU-s and 33,000 GiB-s a month, under the 240,000 vCPU-s and 450,000 GiB-s free tier | $0 |
+| Cloud Scheduler | 15 jobs (5 collectors x 2 schedules, 2 collectors x 1, 3 build/health); 3 free per billing account; $0.10 per job per 31 days | about $1.20 |
+| Cloud Run jobs | 15 executions a day, each up to 5 min at 1 vCPU / 0.5 GiB: about 135,000 vCPU-s and 68,000 GiB-s a month, under the 240,000 vCPU-s and 450,000 GiB-s free tier | $0 |
 | BigQuery | synthetic volumes stay inside 10 GiB storage and 1 TiB queried a month (free tier); on-demand list price beyond that is $6.25 per TiB | $0 |
 | Secret Manager | 1-2 active versions, a few hundred accesses (6 versions and 10,000 accesses free) | $0 |
 | Cloud Storage | raw files deleted after 30 days, well under 1 GiB at about $0.020 per GiB-month | under $0.05 |

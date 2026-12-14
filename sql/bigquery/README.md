@@ -4,12 +4,13 @@ The pipeline runs on DuckDB locally and on BigQuery through `adtech/bigquery.py`
 (`--warehouse bigquery`). These files are the reviewable form of the statements that adapter sends.
 They are **not executed in CI**: CI parses every file with sqlglot's BigQuery dialect and checks the
 rules below (tests/test_bigquery_sql.py); tests/test_bigquery_warehouse.py holds the SQL the adapter
-generates to the same rules, against a mocked client. Nothing here or there has run on BigQuery, so
-no file claims a cost or speed.
+generates to the same rules, against a recording fake client, and tests/test_backend_contract.py
+executes it through tests/bigquery_emulator.py, which translates it back to DuckDB. Nothing here or
+there has run on BigQuery, so no file claims a cost or speed.
 
 | Operation | What `adtech/bigquery.py` does | File |
 |---|---|---|
-| `replace_window` / `replace_table` | load job to `ops.load_<table>` (WRITE_TRUNCATE); one script: ASSERT the load table's row count, then a transaction that DELETEs the window for the refetched accounts (`IN UNNEST(@scope)`; `WHERE TRUE` for a snapshot) and INSERTs from the load table. The rows' window and scope are checked in Python before the load (the file's first ASSERT does it in SQL) | `bronze_replace_window.sql` |
+| `replace_window` / `replace_table` | load job to `ops.load_<table>_<token>`, this write's own (WRITE_TRUNCATE, expires after a day, dropped after the write); one script: ASSERT the load table's row count, then a transaction that DELETEs the window for the refetched accounts (`IN UNNEST(@scope)`; `WHERE TRUE` for a snapshot) and INSERTs from the load table. The rows' window and scope are checked in Python before the load (the file's first ASSERT does it in SQL) | `bronze_replace_window.sql` |
 | `runner.merge_sql` (incremental silver) | the DuckDB MERGE translated by sqlglot, with constant date filters in ON and in `WHEN NOT MATCHED BY SOURCE`, sent between BEGIN and COMMIT TRANSACTION; the staging table is dropped after the commit | `silver_media_daily_merge.sql` |
 | `swap` (full models) | the model's SQL translated into `CREATE OR REPLACE TABLE <layer>._stg_<table> [PARTITION BY ...] AS`, the checks as queries, then a copy job with `WRITE_TRUNCATE` | `publish_gold_pacing.sql` |
 | `append` (run log, build log) | one load job, `WRITE_APPEND` | |

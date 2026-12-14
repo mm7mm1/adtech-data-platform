@@ -5,13 +5,17 @@
 [`infra/terraform/`](../infra/terraform) describes how the platform maps onto Google Cloud:
 datasets per layer, two representative tables (partitioned, clustered, partition filter required),
 the raw-response bucket, Secret Manager containers, three service accounts with dataset- and
-job-level grants, one Cloud Run job per collector plus the build job, Cloud Scheduler entries, a
-log-based alert and an optional budget. It is validated (`fmt`, `init -backend=false`, `validate`)
-in CI and has **never been applied**. The jobs write to its BigQuery datasets through
+job-level grants, one Cloud Run job per collector (all seven) plus the build job, Cloud Scheduler
+entries, a log-based alert and an optional budget. It is validated (`fmt`, `init -backend=false`,
+`validate`) in CI and has **never been applied**. The jobs write to its BigQuery datasets through
 `adtech/bigquery.py`, but would load synthetic data, and the stack is not ready to apply (its README
-says why). Its [README](../infra/terraform/README.md) has the IAM table,
-the deploy steps, a list-price cost estimate (about $0.40 a month for the dev stack, almost all of it
-Cloud Scheduler) and cleanup.
+says why). Variable validations, a module validation and two preconditions refuse configurations
+that cannot work: a job without `ADTECH_WAREHOUSE=bigquery`, datasets in another geography than the
+jobs, a referenced secret that is not created, a bytes cap below BigQuery's minimum; the CLI
+refuses DuckDB on Cloud Run and checks the datasets before writing. Its
+[README](../infra/terraform/README.md) has the IAM table, the full list of checks, the deploy steps,
+a list-price cost estimate (about $1.20 a month for the dev stack, almost all of it Cloud
+Scheduler) and cleanup.
 
 Target shape, not a running system:
 
@@ -29,7 +33,8 @@ Choices worth knowing:
 
 - **One task per job.** A collector loops over its accounts in one task, so only one transaction
   writes a table at a time; two concurrent mutating transactions on one BigQuery table abort one of
-  them.
+  them. If a second writer does run (a hand-started backfill), the adapter reruns the aborted
+  transaction, and fails the run loudly when the retries run out.
 - **Scheduler calls the Cloud Run Admin API** (`jobs:run`) with an OAuth token and argument
   overrides, so one job serves both the 07:00 and the 10:30 mode. That needs
   `run.jobs.runWithOverrides`, granted per job through `roles/run.jobsExecutorWithOverrides`.
@@ -81,8 +86,11 @@ module level, minus the other units' entry modules. A change to `pyproject.toml`
 
 - Every write is a transaction and every model publication is atomic, so a failed or interrupted
   deploy leaves data either old or new.
-- Roll back a job by pointing it at the previous image digest; there is no schema migration in the
-  deploy path, and bronze refuses to write to a table whose columns differ from the code's schema.
+- Roll back a job by pointing it at the previous image digest. The deploy path migrates nothing
+  but one thing: a writer adds its new source columns to bronze as nullable. The image before it
+  does not know that column and refuses the table (a dropped column, to its eyes), so rolling back
+  past a release that added a column means dropping the column first (docs/operations.md,
+  "Changing a bronze schema") or fixing forward. Any other column difference is refused.
 - Run a changed collector once by hand in `retry` mode before the next schedule picks it up.
 
 ## Container image

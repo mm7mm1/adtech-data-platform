@@ -26,6 +26,13 @@ resource "google_bigquery_table" "meta_campaign_daily" {
   require_partition_filter = true
   clustering               = ["account_id", "campaign_id"]
 
+  # The writer adds a source's new columns as NULLABLE (adtech/warehouse.py added_columns); an
+  # apply must not undo them. Other schema changes go through docs/operations.md, "Changing a
+  # bronze schema".
+  lifecycle {
+    ignore_changes = [schema]
+  }
+
   schema = jsonencode([
     { name = "date", type = "DATE", mode = "REQUIRED" },
     { name = "account_id", type = "STRING", mode = "REQUIRED" },
@@ -52,6 +59,10 @@ resource "google_bigquery_table" "run_log" {
     expiration_ms = 400 * 24 * 60 * 60 * 1000
   }
   clustering = ["collector", "status"]
+
+  lifecycle {
+    ignore_changes = [schema]
+  }
 
   schema = jsonencode([
     { name = "run_id", type = "STRING", mode = "REQUIRED" },

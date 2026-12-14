@@ -5,12 +5,44 @@
 | Component | Implemented here | Simulated | Documented only | Missing |
 |---|---|---|---|---|
 | Collectors (5 ad platforms, sheet, FX) | Run loop, retries, contracts, dedupe, empty-answer hold, per-account isolation, pagination guards | APIs: `sources/fake_apis.py` serves a deterministic world in the real response shapes, with scripted faults | | Real API clients, OAuth, quota handling against live APIs |
-| Bronze write contract | Windowed rewrite in one transaction, scoped by account; backfill in chunks; on DuckDB and on BigQuery (`adtech/bigquery.py`: load job, then one transaction) | The BigQuery client is mocked in the tests | BigQuery form in `sql/bigquery/bronze_replace_window.sql` | A run against BigQuery |
-| Silver and gold | Incremental MERGE, full rebuild, unique keys, checks, atomic swap, on either warehouse | BigQuery SQL is translated from the DuckDB models by sqlglot and checked against a mocked client | `sql/bigquery/silver_media_daily_merge.sql`, `publish_gold_pacing.sql` | A run against BigQuery |
+| Bronze write contract | Windowed rewrite in one transaction, scoped by account; backfill in chunks; additive schema evolution; on DuckDB and on BigQuery (`adtech/bigquery.py`: load job into a load table of its own, then one transaction, retried where a rerun cannot write twice) | BigQuery: a recording fake client checks the jobs and SQL; a DuckDB-backed emulator of the client runs them, and the contract tests hold both engines to the same results | BigQuery form in `sql/bigquery/bronze_replace_window.sql` | A run against BigQuery (`tests/integration/test_bigquery_live.py` exists, skipped, not run) |
+| Silver and gold | Incremental MERGE, full rebuild, unique keys, checks, atomic swap, on either warehouse | BigQuery SQL is translated from the DuckDB models by sqlglot, checked against the fake client and executed by the emulator | `sql/bigquery/silver_media_daily_merge.sql`, `publish_gold_pacing.sql` | A run against BigQuery |
 | Observability | Run log, build log, JSON logs in Cloud Logging's shape, watchdog with six alert kinds | Alerts go to a log sink or memory | Log-based metric and alert policy in Terraform; monitoring SQL | Alert delivery (chat bot, paging) |
 | Migration | Reconciliation engine, cut-over criteria, JSON report | The legacy warehouse is built from the new one with seeded defects | Case study in `migration.md` | The original legacy schemas |
-| Infrastructure | The jobs select BigQuery through `ADTECH_WAREHOUSE` | | Terraform for datasets, tables, bucket, IAM, Cloud Run jobs, Scheduler, secrets, monitoring | Never applied; no image is published |
+| Infrastructure | The jobs select BigQuery through `ADTECH_WAREHOUSE`; the CLI refuses DuckDB on Cloud Run and checks the datasets before writing | | Terraform for datasets, tables, bucket, IAM, seven Cloud Run collector jobs and the build job, Scheduler, secrets, monitoring; validations that refuse unsupported configurations | Never applied; no image is published |
 | CI/CD | Lint, types, tests, scenarios, migration demo, Terraform validate, secret scan, deploy plan | | | Deployment (nothing deploys from this repository) |
+
+## Two execution paths
+
+The same package runs both paths; only the warehouse behind `BaseWarehouse` changes.
+
+```mermaid
+flowchart LR
+    subgraph local["Local: adtech demo, scenarios, any step with --db"]
+        FA1["sources/fake_apis.py<br/>synthetic world"] --> C1["collectors"]
+        C1 --> D[("DuckDB file<br/>Warehouse")]
+        D --> T1["transform/runner.py<br/>silver, gold, checks"]
+        T1 --> D
+        D --> W1["watchdog, report"]
+    end
+    subgraph cloud["Cloud (Terraform reference, not applied)"]
+        S["Cloud Scheduler"] --> J["Cloud Run jobs<br/>ADTECH_WAREHOUSE=bigquery"]
+        FA2["sources/fake_apis.py<br/>(no real API clients yet)"] --> J
+        J --> A["adtech/bigquery.py<br/>BigQueryWarehouse"]
+        A -- "load, copy and query jobs<br/>labels step, model; bytes cap" --> B[("BigQuery<br/>config, bronze, silver, gold, ops")]
+        B --> T2["build-models job<br/>silver, gold, checks"]
+        T2 --> B
+        B --> W2["health job<br/>alerts to Cloud Logging"]
+    end
+```
+
+| | Local DuckDB | BigQuery cloud execution |
+|---|---|---|
+| Selected by | default; `--db <file>` | `--warehouse bigquery --project <id>` or `ADTECH_WAREHOUSE=bigquery`, `ADTECH_BQ_PROJECT` (set by Terraform) |
+| Storage | one file; tables named `<layer>_<table>` | one dataset per layer, optionally prefixed (`ADTECH_BQ_DATASET_PREFIX`) for an isolated copy |
+| Commands | all, including `demo`, `scenarios`, `migration-demo` | `collect`, `backfill`, `build`, `health`, `status`, `freshness`, `report`, `seed-registry`, `init-warehouse` |
+| Refused | on Cloud Run (`CLOUD_RUN_JOB` / `K_SERVICE` set): the file would vanish with the execution | replays and the migration demo (thousands of jobs; a DuckDB-only legacy schema); a missing dataset or one in another location |
+| Evidence | tests, scenarios and demo run it | offline only: fake-client unit tests and emulator contract tests; never run on BigQuery |
 
 ## Layers
 
@@ -113,8 +145,11 @@ with a failure class, so the run log and the alerts classify a warehouse failure
 
 | | Here (DuckDB) | BigQuery |
 |---|---|---|
-| Window rewrite | `DELETE` + `INSERT` in one transaction | A load job into `ops.load_<table>`, then `DELETE` + `INSERT ... SELECT` in one multi-statement transaction; the `DELETE` filters `date` with parameters so it prunes partitions |
-| Concurrent writers | One process | Two mutating transactions on one table: one aborts. One Cloud Run task per collector avoids it |
+| Window rewrite | `DELETE` + `INSERT` in one transaction | A load job into `ops.load_<table>_<token>` (this write's own, expiring after a day), then an `ASSERT` on its row count and `DELETE` + `INSERT ... SELECT` in one multi-statement transaction; the `DELETE` filters `date` with parameters so it prunes partitions |
+| Concurrent writers | One writing process per file | Two mutating transactions on one table: one aborts and is rolled back. One Cloud Run task per collector avoids it; when it happens anyway the adapter reruns the aborted script, and fails the run loudly if the retries run out |
+| Retries | none inside the warehouse | Idempotent jobs on any transient error; appends, `transaction()` and DML only when BigQuery refused them (rate limit, concurrent-update abort); a timed-out job is cancelled first |
+| Schema evolution | A writer's new column: `ALTER TABLE ... ADD COLUMN`; a dropped or retyped one: refused | A writer's new column: a `NULLABLE` field appended through the tables API; a dropped or retyped one: refused. Both point at docs/operations.md, "Changing a bronze schema" |
+| Datasets | the file | Created by Terraform (or `adtech init-warehouse` in a dev project); each command checks the ones it uses exist in `ADTECH_BQ_LOCATION` before writing |
 | Incremental MERGE | `MERGE ... WHEN NOT MATCHED BY SOURCE AND t.date >= since THEN DELETE` | Same syntax; without the constant date filter the `BY SOURCE` branch scans the whole target |
 | Publication | `CREATE OR REPLACE` inside a transaction | DDL is not allowed in a transaction on permanent tables; the staging table is built by `CREATE OR REPLACE TABLE ... AS`, then published with a `WRITE_TRUNCATE` copy job, which is atomic |
 | Log tables | `INSERT` in a transaction | One `WRITE_APPEND` load job |

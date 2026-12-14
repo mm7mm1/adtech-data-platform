@@ -1,6 +1,7 @@
 -- The collector's write of one run (BaseWarehouse.replace_window; adtech/bigquery.py runs this shape).
--- 1. A load job writes the parsed rows to ops.load_bronze_meta_campaign_daily (WRITE_TRUNCATE, one per
---    target table; collectors of one table never run concurrently).
+-- 1. A load job writes the parsed rows to a load table of this write alone (WRITE_TRUNCATE; the
+--    adapter names it ops.load_bronze_meta_campaign_daily_<token> and sets it to expire after a day;
+--    shown here without the token), so two writers of one table never read each other's rows.
 -- 2. This script swaps the window for the refetched accounts. Query parameters:
 --    @start, @end DATE: the window; @accounts ARRAY<STRING>: the write scope (skipped and held
 --    accounts are not in it, so they keep their rows); @loaded_at TIMESTAMP.

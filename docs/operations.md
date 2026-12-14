@@ -129,10 +129,11 @@ scenarios 2 and 3.
    platform returned two versions of one record.
 2. Capture a sample response in a test (`tests/test_parsers.py` holds one per quirk) and change the
    parser and its `Contract`.
-3. For a new column the business needs, add it to the bronze schema and migrate the table by hand
-   (`ALTER TABLE ... ADD COLUMN`) before deploying: a write refuses a table whose columns differ
-   from the schema. Models that should read it need one `--full-refresh` build, because an
-   incremental `MERGE` refuses a changed column set.
+3. For a new column the business needs, add it to the bronze schema: the next write adds it to
+   the table as nullable on either engine and logs `schema_evolved`. Removing or retyping a column
+   is not applied by a write; follow [changing a bronze schema](#changing-a-bronze-schema). Models
+   that should read the new column need one `--full-refresh` build, because an incremental `MERGE`
+   refuses a changed column set.
 4. Deploy (see [failed deployment](#failed-deployment)), then rerun the stale accounts and backfill
    the days the account missed.
 
@@ -173,6 +174,42 @@ not start a job. Reproduced by scenario 10.
 4. The next run reaches back over the gap by itself (a `catch_up` WARNING names the start date;
    see [failure-scenarios.md](failure-scenarios.md#what-scenario-10-shows-about-rolling-windows)).
    Only a gap longer than 14 days needs a backfill: the `catch_up_exceeded` ERROR prints the command.
+
+## Changing a bronze schema
+
+**Signal.** A collector run fails with `SchemaMismatch` naming the table, the columns the writer
+drops and the columns it retypes (`... migrate it by hand (docs/operations.md, 'Changing a bronze
+schema')`). Nothing was written: the check runs before the write.
+
+Adding a column needs nothing (above). Dropping or retyping one changes what history means, so a
+person does it, with the collector's schedule paused and the code that needs the new schema ready
+to deploy:
+
+1. Pause the collector's two scheduler entries (`gcloud scheduler jobs pause collect-meta-normal
+   --location us-central1`, and `-retry`), or stop running it locally.
+2. Migrate the table. DuckDB:
+   `ALTER TABLE bronze_meta_campaign_daily ALTER COLUMN spend SET DATA TYPE DECIMAL(18,6)`, or
+   `... DROP COLUMN purchases`. BigQuery, for a widening change it allows in place (`INT64` to
+   `NUMERIC` or `FLOAT64`, `NUMERIC` to `BIGNUMERIC`):
+   `ALTER TABLE bronze.meta_campaign_daily ALTER COLUMN clicks SET DATA TYPE NUMERIC`; to drop:
+   `ALTER TABLE bronze.meta_campaign_daily DROP COLUMN purchases`. For any other change, rebuild
+   beside it and swap:
+   ```sql
+   CREATE TABLE bronze.meta_campaign_daily_new
+   PARTITION BY date CLUSTER BY account_id OPTIONS (require_partition_filter = TRUE) AS
+   SELECT * REPLACE (CAST(spend AS NUMERIC) AS spend)
+   FROM bronze.meta_campaign_daily WHERE date >= '2000-01-01';
+   -- compare row counts and day totals, then:
+   ALTER TABLE bronze.meta_campaign_daily RENAME TO meta_campaign_daily_old;
+   ALTER TABLE bronze.meta_campaign_daily_new RENAME TO meta_campaign_daily;
+   ```
+   Keep `_old` until the next build has passed, then drop it. If the source still serves the
+   history, a [backfill](#backfill-recovery) after the deploy is the alternative to converting it.
+3. For the two tables Terraform declares, change their schema in `infra/terraform/bigquery.tf`
+   too; Terraform ignores schema changes on them (so it never undoes an added column), so the edit
+   keeps the declaration honest and applies only to a new environment.
+4. Deploy the code, resume the schedule, run the collector once by hand, then
+   `adtech build --full-refresh` so silver and gold are rebuilt with the new column set.
 
 ## Failed deployment
 

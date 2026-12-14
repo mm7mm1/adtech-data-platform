@@ -73,12 +73,12 @@ flowchart LR
 | Area | State | Where |
 |---|---|---|
 | Collectors with retries, contracts, duplicate and empty-answer handling | Implemented, against synthetic APIs | [`adtech/collectors/`](adtech/collectors), [`adtech/errors.py`](adtech/errors.py) |
-| Bronze write contract: windowed rewrite in one transaction, scoped by account | Implemented on DuckDB; on BigQuery through an adapter tested against a mocked client, never run on BigQuery | [`adtech/warehouse.py`](adtech/warehouse.py), [`adtech/bigquery.py`](adtech/bigquery.py) |
-| Silver and gold: incremental MERGE, unique keys, checks, atomic publication | Implemented on DuckDB; the same on BigQuery, untested there | [`adtech/transform/`](adtech/transform) |
+| Bronze write contract: windowed rewrite in one transaction, scoped by account; additive schema evolution | Implemented on DuckDB and through the BigQuery adapter; the adapter is tested offline (fake client, DuckDB-backed emulator), never run on BigQuery | [`adtech/warehouse.py`](adtech/warehouse.py), [`adtech/bigquery.py`](adtech/bigquery.py) |
+| Silver and gold: incremental MERGE, unique keys, checks, atomic publication | Implemented on DuckDB; through the adapter on the emulator, with the same results; never run on BigQuery | [`adtech/transform/`](adtech/transform) |
 | Run log, build log, structured logging, watchdog | Implemented | [`adtech/monitoring/`](adtech/monitoring), [`adtech/logging_setup.py`](adtech/logging_setup.py) |
 | Migration reconciliation and cut-over criteria | Implemented on a simulated legacy warehouse | [`adtech/migration/`](adtech/migration) |
 | BigQuery SQL for the same operations | Reference, parsed and rule-checked, never run against BigQuery | [`sql/bigquery/`](sql/bigquery) |
-| GCP infrastructure | Reference Terraform, validated, never applied | [`infra/terraform/`](infra/terraform) |
+| GCP infrastructure | Reference Terraform for the BigQuery path, validated, with checks that refuse unsupported configurations; never planned against a project or applied | [`infra/terraform/`](infra/terraform) |
 | Real API clients | Not implemented | [docs/limitations.md](docs/limitations.md) |
 
 The guarantees the code keeps, each tested:
@@ -91,6 +91,28 @@ The guarantees the code keeps, each tested:
 - After missed runs, or an account that failed all day, the next scheduled run reaches back over the gap (up to 14 days), so no date keeps a half-restated number.
 - Reruns and backfills are idempotent: rerunning after a crash ends where one clean run ends.
 - Money is `DECIMAL` from the parser to gold; a test checks that planned plus unmapped spend equals total spend to the cent.
+
+## What is verified, and how
+
+| | What it is | Evidence in this repository |
+|---|---|---|
+| Original production | The agency's system the figures above describe | None: it is described, not reproduced or measured |
+| Public reconstruction | Everything here: synthetic world, from-scratch code | The code itself |
+| Local DuckDB execution | The whole pipeline, the ten scenarios, the migration demo | `adtech demo`, `adtech scenarios`, `pytest`, all run in CI |
+| BigQuery adapter, offline | The jobs and GoogleSQL the adapter sends; the pipeline run through the adapter on an emulator of the BigQuery client backed by DuckDB, ending with the same tables as DuckDB | `tests/test_bigquery_warehouse.py`, `tests/test_backend_contract.py` (run in CI). Evidence about the adapter's logic, not about BigQuery |
+| BigQuery cloud execution | The same jobs on real BigQuery | **Not verified.** `tests/integration/test_bigquery_live.py` would check it on throwaway datasets in a dev project; it bills that project, is skipped unless `ADTECH_BQ_LIVE=1`, and has not been run |
+| Cloud Run, Scheduler, IAM | The Terraform reference | `terraform validate` and its variable validations in CI; never planned against a project or applied |
+
+To try the BigQuery path in a dev project of your own (it creates datasets and bills queries;
+nothing in this repository has done it):
+
+```bash
+pip install -e '.[bigquery]'
+export ADTECH_WAREHOUSE=bigquery ADTECH_BQ_PROJECT=<dev project> ADTECH_BQ_LOCATION=EU ADTECH_BQ_DATASET_PREFIX=dev_
+adtech init-warehouse && adtech seed-registry && adtech collect && adtech build && adtech health
+```
+
+[infra/terraform/README.md](infra/terraform/README.md) describes the scheduled deployment.
 
 ## Documentation
 

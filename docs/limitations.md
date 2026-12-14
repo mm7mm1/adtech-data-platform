@@ -12,12 +12,13 @@ is a public, synthetic reconstruction and must not touch real APIs or create bil
   the jobs; the collectors do not write to it.
 - **Alerts are not delivered.** `AlertSink` has a log sink and an in-memory sink; delivery to chat or
   paging is the two alert policies in Terraform, which have not been applied.
-- **The Terraform stack is not ready to apply.** The jobs now write to BigQuery
-  (`ADTECH_WAREHOUSE=bigquery`), so data outlives an execution, but they would load synthetic data
-  from the fake APIs, the default collector map deploys two of the seven collectors (the watchdog
-  would report the other five as missed runs every day), and the account registry has to be seeded
-  once by someone allowed to write the `config` dataset (`adtech seed-registry`), which the
-  collectors may only read.
+- **The Terraform stack is not ready to apply.** The jobs write to BigQuery
+  (`ADTECH_WAREHOUSE=bigquery`, enforced by a module validation and by the CLI, which refuses DuckDB
+  on Cloud Run), so data outlives an execution, and all seven collectors are deployed. But they would
+  load synthetic data from the fake APIs, and the account registry has to be seeded once by someone
+  allowed to write the `config` dataset (`adtech seed-registry`), which the collectors may only read.
+- **Migration reconciliation runs on DuckDB only.** It attaches the derived legacy schema next to
+  the new one inside DuckDB; `migration-demo` refuses `--warehouse bigquery` (exit 2).
 - **No orchestration beyond the schedule.** The build runs at fixed times after the collectors;
   it does not wait for them. A late collector is picked up by the 11:25 build or the next day's.
 
@@ -25,9 +26,19 @@ is a public, synthetic reconstruction and must not touch real APIs or create bil
 
 - **The legacy warehouse is derived from the new one.** It tests the reconciliation engine against
   known defects; it does not reproduce a real legacy schema or its quirks.
-- **One process writes.** DuckDB has no concurrent writers here; BigQuery's behaviour (a second
-  mutating transaction on the same table aborts) is documented and avoided by design (one Cloud Run
-  task per collector), not tested.
+- **Concurrency is designed for, and emulated, not observed.** One Cloud Run task per collector
+  keeps one writer per table. When a second writer does collide on BigQuery (a backfill started by
+  hand, say), each write stages its rows in a load table of its own, and the transaction that loses
+  is rolled back by BigQuery and retried by the adapter; when the retries run out the run fails and
+  the table keeps what the other writer committed. The contract tests reproduce this with the
+  emulator, which aborts a script midway and lets a rival commit first; BigQuery's own conflict
+  detection is not exercised. DuckDB allows one writing process per file.
+- **The BigQuery emulator is an approximation.** `tests/bigquery_emulator.py` executes the adapter's
+  jobs on DuckDB after translating the SQL back with sqlglot. Its partition-filter check looks for
+  the partition column in the reading statement's own `WHERE`, not whether BigQuery could prune
+  with it; it answers `INFORMATION_SCHEMA.PARTITIONS` only for the adapter's freshness query; it
+  does not bill, enforce quotas, or model BigQuery's numeric rounding beyond `NUMERIC` as
+  `DECIMAL(38, 9)`.
 - **Time is simulated.** Retries use an injected clock and sleep; the time budget and jitter are
   tested as arithmetic, not against wall-clock behaviour of real APIs.
 - **The BigQuery SQL is translated, not hand-written.** The models, checks and monitoring queries
@@ -49,14 +60,19 @@ is a public, synthetic reconstruction and must not touch real APIs or create bil
   because incremental silver finds their window only through the log.
 - **Unmapped error codes are `unknown`** and not retried until someone maps them. The BigQuery
   client's exceptions (google-api-core, google-auth, requests) are translated into `PlatformError` at
-  the warehouse boundary; the platform API clients do not exist yet, so nothing maps theirs. A failed
-  warehouse write is not retried in the run (the client library retries its own API calls): the
-  collector run fails as a whole and the retry run rewrites the window.
-- **Bronze schema changes need a manual migration.** A write refuses a table whose columns differ
-  from the code's schema, on DuckDB and on BigQuery (where column types are compared, not modes, so
-  the `REQUIRED` columns of the Terraform tables match); this branch changed FX and media-plan money
-  from `DOUBLE` to `DECIMAL`, so a warehouse built before it needs `ALTER TABLE` or a rebuild from
-  the APIs.
+  the warehouse boundary; the platform API clients do not exist yet, so nothing maps theirs. The
+  adapter retries a failed job only where a rerun cannot write twice: idempotent jobs (reads,
+  `CREATE OR REPLACE`, `WRITE_TRUNCATE` loads and copies, the window script) on any transient error;
+  appends, `transaction()` scripts and DML on a rate limit or a concurrent-update abort only. Past
+  that the collector run fails as a whole, the table untouched, and the retry run rewrites the
+  window.
+- **Only additive bronze schema changes apply themselves.** A writer's new column is added to the
+  table as nullable, on DuckDB (`ALTER TABLE ... ADD COLUMN`) and on BigQuery (a `NULLABLE` field
+  appended through the tables API), and logged as `schema_evolved`; older rows read `NULL`. A
+  dropped or retyped column is refused before anything is written, naming the migration in
+  docs/operations.md, "Changing a bronze schema". Types are compared, not modes, so the `REQUIRED`
+  columns of the Terraform tables match. This branch changed FX and media-plan money from `DOUBLE`
+  to `DECIMAL`, so a warehouse built before it needs that migration.
 - **On BigQuery a few reads scan a whole column.** `last_loaded` reads `_loaded_at` across every
   partition of a bronze table (8 bytes a row, capped by `maximum_bytes_billed`); freshness reads
   partition metadata instead. Silver tables the adapter creates do not require a partition filter,
@@ -73,11 +89,14 @@ is a public, synthetic reconstruction and must not touch real APIs or create bil
 
 ## Not verified
 
-- **The BigQuery adapter has not run against BigQuery.** Its tests replace the client and check the
-  SQL (parsed with sqlglot's BigQuery dialect and held to the partition-filter and transaction rules),
-  the job configurations and the load payloads, without credentials or network. Whether BigQuery
-  accepts every statement, prunes partitions as intended, and what the jobs bill is not known; one
-  run in a sandbox project with `bq query --dry_run` on the logged statements would show it.
+- **The BigQuery adapter has not run against BigQuery.** Two offline layers test it, without
+  credentials or network: a recording fake client checks the SQL (parsed with sqlglot's BigQuery
+  dialect and held to the partition-filter and transaction rules), the job configurations and the
+  load payloads; the DuckDB-backed emulator runs the whole pipeline through the adapter and the
+  contract tests compare its tables with DuckDB's. Neither is evidence that BigQuery accepts every
+  statement, prunes partitions as intended, or what the jobs bill.
+  `tests/integration/test_bigquery_live.py` would show it on throwaway datasets in a dev project; it
+  is skipped unless `ADTECH_BQ_LIVE=1` and has not been run.
 - **Terraform has not been applied.** `validate` checks it against the provider schema; it does not
   prove the IAM is sufficient or that the jobs start. One apply in a sandbox project would.
 - **The Docker image is built and run, not deployed.** CI and a local run prove it starts and passes

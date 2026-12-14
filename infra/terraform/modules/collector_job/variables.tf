@@ -37,9 +37,17 @@ variable "secrets" {
 }
 
 variable "env" {
-  description = "Plain environment variables."
+  description = "Plain environment variables. Must point the job at BigQuery: a DuckDB file dies with the execution."
   type        = map(string)
-  default     = {}
+
+  validation {
+    condition = (
+      lookup(var.env, "ADTECH_WAREHOUSE", "") == "bigquery"
+      && lookup(var.env, "ADTECH_BQ_PROJECT", "") != ""
+      && lookup(var.env, "ADTECH_BQ_LOCATION", "") != ""
+    )
+    error_message = "env must set ADTECH_WAREHOUSE=bigquery, ADTECH_BQ_PROJECT and ADTECH_BQ_LOCATION: a Cloud Run job's file system does not outlive the execution, so a DuckDB warehouse would start empty every run (the CLI refuses it too)."
+  }
 }
 
 variable "schedules" {

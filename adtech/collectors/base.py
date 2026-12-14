@@ -20,6 +20,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
+from functools import partial
 from typing import Any, ClassVar, TypeVar
 
 from adtech.context import RETRY, RunContext
@@ -106,7 +107,7 @@ class AccountCollector(Collector):
         for account in accounts:
             try:
                 pool[account.account_id] = self.retried(
-                    lambda account=account: self.fetch_account(account, start, end),
+                    partial(self.fetch_account, account, start, end),
                     label=f"{self.name} {account.account_id}",
                 )
             except Exception as exc:  # every failure ends up in the summary, none is swallowed

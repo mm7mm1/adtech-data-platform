@@ -84,7 +84,7 @@ def redact(text: str, hits: set[Span]) -> str:
 
 
 def evaluate(analyzer, examples) -> dict:
-    counts = {label: Counter() for label in ENTITIES}
+    counts: dict[str, Counter[str]] = {label: Counter() for label in ENTITIES}
     for example in examples:
         expected = {Span(s.start, s.end, LABELS[s.label]) for s in example.spans if s.label in LABELS}
         found = detect(analyzer, example.text)

@@ -69,7 +69,9 @@ def parse_plan(values: list[list[str]]) -> list[dict[str, Any]]:
     if missing:
         raise PlanError(f"missing columns: {missing}")
     index = {field: header.index(title) for title, field in HEADERS.items()}
-    rows, problems, seen = [], [], {}
+    rows: list[dict[str, Any]] = []
+    problems: list[str] = []
+    seen: dict[str, int] = {}
     for number, raw in enumerate(values[1:], start=2):  # sheet row numbers; the header is row 1
         cells = [c.strip() for c in raw] + [""] * (len(header) - len(raw))
         line_id = cells[index["plan_line_id"]]
@@ -81,17 +83,19 @@ def parse_plan(values: list[list[str]]) -> list[dict[str, Any]]:
             platform = PLATFORMS.get(cells[index["platform"]].lower())
             if platform is None:
                 raise ValueError(f"unknown platform {cells[index['platform']]!r}")
-            row = {
+            flight_start = _date(cells[index["flight_start"]])
+            flight_end = _date(cells[index["flight_end"]])
+            row: dict[str, Any] = {
                 "plan_line_id": line_id,
                 "advertiser_name": cells[index["advertiser_name"]],
                 "platform": platform,
                 "objective": cells[index["objective"]],
-                "flight_start": _date(cells[index["flight_start"]]),
-                "flight_end": _date(cells[index["flight_end"]]),
+                "flight_start": flight_start,
+                "flight_end": flight_end,
                 "budget_usd": _number(cells[index["budget_usd"]]),
                 "planned_impressions": int(_number(cells[index["planned_impressions"]])),
             }
-            if row["flight_end"] < row["flight_start"]:
+            if flight_end < flight_start:
                 raise ValueError("flight ends before it starts")
         except ValueError as exc:
             problems.append(f"row {number}: {exc}")

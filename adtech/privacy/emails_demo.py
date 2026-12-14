@@ -94,7 +94,7 @@ def truth_spans(text: str, truth: list[tuple[str, str]]) -> list[Span]:
 
 
 def score(messages: list[Message], truth: dict, hits: dict) -> dict:
-    counts = {label: Counter() for label in ENTITIES}
+    counts: dict[str, Counter[str]] = {label: Counter() for label in ENTITIES}
     over: Counter = Counter()
     for m in messages:
         found, expected = merge(hits[m.message_id]), truth_spans(m.body, truth.get(m.message_id, []))

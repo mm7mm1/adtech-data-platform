@@ -169,7 +169,7 @@ class World:
                 flight_start=begin,
                 flight_end=finish,
                 budget_usd=budget,
-                planned_impressions=round(budget / cpm * 1000 * rng.uniform(0.9, 1.1), -3),
+                planned_impressions=int(round(budget / cpm * 1000 * rng.uniform(0.9, 1.1), -3)),
             )
             self.plan_lines.append(line)
             self._campaigns_for(line, rng)

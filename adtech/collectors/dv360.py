@@ -67,10 +67,12 @@ class Dv360Collector(AccountCollector):
     schema = SCHEMA
 
     def fetch_account(self, account: Account, start: date, end: date) -> list[dict[str, Any]]:
-        if not account.report_id:
+        # A local, so the narrowing to str holds inside the poll lambda.
+        report_ref = account.report_id
+        if not report_ref:
             raise ValueError(f"dv360 account {account.account_id} has no report_id in the registry")
-        report_id = self.api.run_query(account.report_id, account.account_id, start, end)
-        path = self.poll(lambda: self._ready(account.report_id, report_id), f"dv360 report {report_id}")
+        report_id = self.api.run_query(report_ref, account.account_id, start, end)
+        path = self.poll(lambda: self._ready(report_ref, report_id), f"dv360 report {report_id}")
         return parse_report(self.api.download(path), account.account_id)
 
     def _ready(self, query_id: str, report_id: str) -> str | None:

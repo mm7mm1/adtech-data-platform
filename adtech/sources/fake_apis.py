@@ -17,6 +17,7 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, timedelta
+from typing import Any
 
 from adtech.context import days_between
 from adtech.errors import PlatformError
@@ -83,7 +84,7 @@ class GoogleAdsApi(_FakeApi):
         self._require_account(customer_id)
         results = []
         for day, campaign, d in self._account_delivery(customer_id, start, end):
-            metrics = {
+            metrics: dict[str, str | float] = {
                 "impressions": str(d.impressions),
                 "clicks": str(d.clicks),
                 "costMicros": str(round(self.world.local_cost(campaign, day, d.cost_usd) * 1_000_000)),
@@ -98,7 +99,7 @@ class GoogleAdsApi(_FakeApi):
                 }
             )
         offset = int(page_token or 0)
-        response = {"results": results[offset : offset + self.page_size]}
+        response: dict[str, Any] = {"results": results[offset : offset + self.page_size]}
         if offset + self.page_size < len(results):
             response["nextPageToken"] = str(offset + self.page_size)
         return response
@@ -158,7 +159,7 @@ class MetaApi(_FakeApi):
     def job_results(self, run_id: str, after: str | None = None) -> dict:
         rows = self._jobs[run_id]["rows"]
         offset = int(after or 0)
-        paging = {"cursors": {"after": str(offset + self.page_size)}}
+        paging: dict[str, Any] = {"cursors": {"after": str(offset + self.page_size)}}
         if offset + self.page_size < len(rows):
             paging["next"] = f"https://graph.invalid/{run_id}/insights?after={offset + self.page_size}"
         return {"data": rows[offset : offset + self.page_size], "paging": paging}
@@ -230,7 +231,7 @@ class Dv360Api(_FakeApi):
         report = self._reports[report_id]
         report["polls"] += 1
         state = self._STATES[min(report["polls"], self.polls_until_done) - 1]
-        metadata = {"status": {"state": state}}
+        metadata: dict[str, Any] = {"status": {"state": state}}
         if state == "DONE":
             metadata["googleCloudStoragePath"] = f"https://storage.invalid/dv360/{report_id}.csv"
         return {"key": {"queryId": query_id, "reportId": report_id}, "metadata": metadata}
@@ -379,8 +380,11 @@ class Platforms:
     def fake(cls, world: World, today: date, faults: FaultInjector | None = None) -> Platforms:
         faults = faults or FaultInjector()
         return cls(
-            *(
-                api(world, today, faults)
-                for api in (GoogleAdsApi, MetaApi, TikTokApi, Dv360Api, Cm360Api, SheetsApi, FxApi)
-            )
+            google_ads=GoogleAdsApi(world, today, faults),
+            meta=MetaApi(world, today, faults),
+            tiktok=TikTokApi(world, today, faults),
+            dv360=Dv360Api(world, today, faults),
+            cm360=Cm360Api(world, today, faults),
+            sheets=SheetsApi(world, today, faults),
+            fx=FxApi(world, today, faults),
         )

@@ -26,7 +26,7 @@ TRANSIENT_CODES = {40100, 50000, 50002}
 
 def check_response(body: dict[str, Any]) -> dict[str, Any]:
     """Errors arrive as HTTP 200 with a non-zero `code`, so the status line says nothing."""
-    code = body.get("code")
+    code = body.get("code", "no code")
     if code != 0:
         raise PlatformError("tiktok", code, body.get("message", ""), transient=code in TRANSIENT_CODES)
     return body["data"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 
 from adtech.collectors.base import Collector, RunSummary
 from adtech.context import RunContext, days_between
@@ -23,7 +24,7 @@ class FxCollector(Collector):
         start, end = ctx.window(self.window_days)
         rows = []
         for day in days_between(start, end):
-            body = self.retried(lambda day=day: self.api.daily(day), label=f"{self.name} {day}")
+            body = self.retried(partial(self.api.daily, day), label=f"{self.name} {day}")
             if body["date"] != day.isoformat():
                 # No fixing that day; the API answers with the previous one. Silver
                 # carries the last rate forward, so nothing is stored under this date.

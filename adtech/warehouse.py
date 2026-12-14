@@ -134,8 +134,11 @@ class Warehouse:
         if outside:
             # A row outside the deleted slice would survive the next run's delete and double up.
             raise ValueError(f"{table}: {len(outside)} rows outside {start}..{end}, e.g. {min(outside)}")
-        where, params = f"{date_column} BETWEEN ? AND ?", [start, end]
+        where = f"{date_column} BETWEEN ? AND ?"
+        params: list[object] = [start, end]
         if scope is not None:
+            if scope_column is None:
+                raise ValueError(f"{table}: a write scope needs scope_column")
             scope = sorted(set(scope))
             if not scope:
                 raise ValueError(f"{table}: empty write scope")

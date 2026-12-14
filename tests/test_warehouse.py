@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta
 
+import duckdb
 import pytest
 
 from adtech.warehouse import SchemaMismatch
@@ -36,28 +37,50 @@ def test_window_rewrite_leaves_history_outside_it(wh):
 
 def test_scope_rewrites_only_the_listed_accounts(wh):
     seed(wh)
-    wh.replace_window("t", SCHEMA, rows("a", date(2026, 10, 8), date(2026, 10, 10), 2),
-                      start=date(2026, 10, 8), end=date(2026, 10, 10), loaded_at=DAY2,
-                      scope_column="account_id", scope=["a"])
+    wh.replace_window(
+        "t",
+        SCHEMA,
+        rows("a", date(2026, 10, 8), date(2026, 10, 10), 2),
+        start=date(2026, 10, 8),
+        end=date(2026, 10, 10),
+        loaded_at=DAY2,
+        scope_column="account_id",
+        scope=["a"],
+    )
     assert wh.query("SELECT account_id, MAX(value) AS v FROM t GROUP BY 1 ORDER BY 1") == [
-        {"account_id": "a", "v": 2}, {"account_id": "b", "v": 1}]
+        {"account_id": "a", "v": 2},
+        {"account_id": "b", "v": 1},
+    ]
 
 
 def test_rows_outside_the_window_are_refused_and_nothing_changes(wh):
     seed(wh)
     before = snapshot(wh)
     with pytest.raises(ValueError, match="outside"):
-        wh.replace_window("t", SCHEMA, rows("a", date(2026, 10, 7), date(2026, 10, 10), 2),
-                          start=date(2026, 10, 8), end=date(2026, 10, 10), loaded_at=DAY2)
+        wh.replace_window(
+            "t",
+            SCHEMA,
+            rows("a", date(2026, 10, 7), date(2026, 10, 10), 2),
+            start=date(2026, 10, 8),
+            end=date(2026, 10, 10),
+            loaded_at=DAY2,
+        )
     assert snapshot(wh) == before
 
 
 def test_rows_of_an_account_outside_the_scope_are_refused(wh):
     seed(wh)
     with pytest.raises(ValueError, match="write scope"):
-        wh.replace_window("t", SCHEMA, rows("b", date(2026, 10, 8), date(2026, 10, 8), 2),
-                          start=date(2026, 10, 8), end=date(2026, 10, 10), loaded_at=DAY2,
-                          scope_column="account_id", scope=["a"])
+        wh.replace_window(
+            "t",
+            SCHEMA,
+            rows("b", date(2026, 10, 8), date(2026, 10, 8), 2),
+            start=date(2026, 10, 8),
+            end=date(2026, 10, 10),
+            loaded_at=DAY2,
+            scope_column="account_id",
+            scope=["a"],
+        )
 
 
 def test_a_failing_insert_rolls_the_delete_back(wh):
@@ -65,16 +88,23 @@ def test_a_failing_insert_rolls_the_delete_back(wh):
     before = snapshot(wh)
     bad = rows("a", date(2026, 10, 8), date(2026, 10, 10), 2)
     bad[-1]["value"] = "not a number"
-    with pytest.raises(Exception):
+    with pytest.raises(duckdb.Error):
         wh.replace_window("t", SCHEMA, bad, start=date(2026, 10, 8), end=date(2026, 10, 10), loaded_at=DAY2)
     assert snapshot(wh) == before
 
 
 def test_stale_keys_are_the_ones_not_rewritten_today(wh):
     seed(wh)
-    wh.replace_window("t", SCHEMA, rows("a", date(2026, 10, 8), date(2026, 10, 10), 2),
-                      start=date(2026, 10, 8), end=date(2026, 10, 10), loaded_at=DAY2,
-                      scope_column="account_id", scope=["a"])
+    wh.replace_window(
+        "t",
+        SCHEMA,
+        rows("a", date(2026, 10, 8), date(2026, 10, 10), 2),
+        start=date(2026, 10, 8),
+        end=date(2026, 10, 10),
+        loaded_at=DAY2,
+        scope_column="account_id",
+        scope=["a"],
+    )
     stale = wh.stale_keys("t", "account_id", start=date(2026, 10, 8), end=date(2026, 10, 10), today=DAY2.date())
     assert stale == {"b"}
 

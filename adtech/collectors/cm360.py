@@ -46,15 +46,17 @@ def parse_report(text: str, account_id: str) -> list[dict[str, Any]]:
     for record in reader:
         if record and record[0] == "Grand Total:":
             break
-        rows.append({
-            "date": date.fromisoformat(record[index["date"]]),
-            "account_id": account_id,
-            "campaign": record[index["campaign"]],
-            "activity": record[index["activity"]],
-            "conversions": float(record[index["conversions"]]),
-            "click_through": float(record[index["click_through"]]),
-            "view_through": float(record[index["view_through"]]),
-        })
+        rows.append(
+            {
+                "date": date.fromisoformat(record[index["date"]]),
+                "account_id": account_id,
+                "campaign": record[index["campaign"]],
+                "activity": record[index["activity"]],
+                "conversions": float(record[index["conversions"]]),
+                "click_through": float(record[index["click_through"]]),
+                "view_through": float(record[index["view_through"]]),
+            }
+        )
     return rows
 
 

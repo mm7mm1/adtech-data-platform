@@ -31,9 +31,11 @@ class FxCollector(Collector):
             rows += [{"date": day, "currency": c, "units_per_usd": float(r)} for c, r in body["rates"].items()]
         if not rows:
             raise RuntimeError(f"{self.name}: no fixing in {start}..{end}")
-        summary = RunSummary(self.name, ctx.mode, start, end, written=sorted({r["currency"] for r in rows}),
-                             unit="currencies")
-        summary.rows = self.wh.replace_window(self.table, self.schema, rows, start=start, end=end,
-                                              loaded_at=ctx.loaded_at)
+        summary = RunSummary(
+            self.name, ctx.mode, start, end, written=sorted({r["currency"] for r in rows}), unit="currencies"
+        )
+        summary.rows = self.wh.replace_window(
+            self.table, self.schema, rows, start=start, end=end, loaded_at=ctx.loaded_at
+        )
         log.info(summary.line())
         return summary

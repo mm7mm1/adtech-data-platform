@@ -35,20 +35,24 @@ def test_grouping_preserves_transitive_matches():
         ("Independent unrelated document", []),
         ("Different material for evaluation", []),
     ]
-    examples, rejected = curate([
-        {"text": text, "NER": [{"entity": value, "label": label} for value, label in annotations]}
-        for text, annotations in rows
-    ])
+    examples, rejected = curate(
+        [
+            {"text": text, "NER": [{"entity": value, "label": label} for value, label in annotations]}
+            for text, annotations in rows
+        ]
+    )
     assert rejected == 0
     splits = grouped_split(examples)
     assert any(all(example in split for example in examples[:3]) for split in splits.values())
 
 
 def test_ambiguous_annotations_are_rejected():
-    examples, rejected = curate([
-        {"text": "Alice called Alice", "NER": [{"entity": "Alice", "label": "PERSON"}]},
-        {"text": "No name here", "NER": [{"entity": "Alice", "label": "PERSON"}]},
-    ])
+    examples, rejected = curate(
+        [
+            {"text": "Alice called Alice", "NER": [{"entity": "Alice", "label": "PERSON"}]},
+            {"text": "No name here", "NER": [{"entity": "Alice", "label": "PERSON"}]},
+        ]
+    )
     assert examples == []
     assert rejected == 2
 

@@ -43,8 +43,10 @@ def test_every_collector_loads_every_account_over_its_window(wh, world, registry
 
 def test_bronze_holds_what_the_platform_reported(wh, world, registry):
     run(wh, world, DAY2, GoogleAdsCollector)
-    loaded = {(r["campaign_id"], r["date"]): r["impressions"]
-              for r in wh.query("SELECT campaign_id, date, impressions FROM bronze_google_ads_campaign_daily")}
+    loaded = {
+        (r["campaign_id"], r["date"]): r["impressions"]
+        for r in wh.query("SELECT campaign_id, date, impressions FROM bronze_google_ads_campaign_daily")
+    }
     expected = {}
     for campaign in world.campaigns:
         if campaign.platform != "google_ads":
@@ -59,12 +61,16 @@ def test_bronze_holds_what_the_platform_reported(wh, world, registry):
 def test_restated_days_are_replaced_not_duplicated(wh, world, registry):
     run(wh, world, DAY1, MetaCollector)
     run(wh, world, DAY2, MetaCollector)
-    duplicates = wh.scalar("SELECT COUNT(*) FROM (SELECT date, campaign_id FROM bronze_meta_campaign_daily "
-                           "GROUP BY ALL HAVING COUNT(*) > 1)")
+    duplicates = wh.scalar(
+        "SELECT COUNT(*) FROM (SELECT date, campaign_id FROM bronze_meta_campaign_daily "
+        "GROUP BY ALL HAVING COUNT(*) > 1)"
+    )
     assert duplicates == 0
     campaign = next(c for c in world.campaigns if c.platform == "meta" and c.start < date(2026, 10, 1))
-    restated = wh.scalar("SELECT impressions FROM bronze_meta_campaign_daily WHERE campaign_id = ? AND date = ?",
-                         [campaign.campaign_id, date(2026, 10, 13)])
+    restated = wh.scalar(
+        "SELECT impressions FROM bronze_meta_campaign_daily WHERE campaign_id = ? AND date = ?",
+        [campaign.campaign_id, date(2026, 10, 13)],
+    )
     assert restated == world.reported(campaign, date(2026, 10, 13), DAY2).impressions
 
 
@@ -80,7 +86,10 @@ def test_a_transient_error_is_retried_within_the_run(wh, world, registry):
 def test_a_failed_account_is_skipped_and_keeps_its_rows(wh, world, registry, caplog):
     run(wh, world, DAY1, MetaCollector)
     account = world.advertisers[0].accounts["meta"]
-    query = "SELECT date, campaign_id, impressions, _loaded_at FROM bronze_meta_campaign_daily WHERE account_id = ? ORDER BY 1, 2"
+    query = (
+        "SELECT date, campaign_id, impressions, _loaded_at FROM bronze_meta_campaign_daily "
+        "WHERE account_id = ? ORDER BY 1, 2"
+    )
     before = wh.query(query, [account])
     faults = FaultInjector({("meta", account): Always(PlatformError("meta", 190, "access token expired"))})
     with caplog.at_level(logging.ERROR):
@@ -88,8 +97,10 @@ def test_a_failed_account_is_skipped_and_keeps_its_rows(wh, world, registry, cap
     assert list(summary.skipped) == [account]
     assert wh.query(query, [account]) == before
     assert faults.calls[("meta", account)] == 1  # a permanent error is not retried
-    others = wh.scalar("SELECT MIN(CAST(_loaded_at AS DATE)) FROM bronze_meta_campaign_daily "
-                       "WHERE account_id <> ? AND date >= ?", [account, date(2026, 10, 12)])
+    others = wh.scalar(
+        "SELECT MIN(CAST(_loaded_at AS DATE)) FROM bronze_meta_campaign_daily WHERE account_id <> ? AND date >= ?",
+        [account, date(2026, 10, 12)],
+    )
     assert others == DAY2
     assert f"skipped: {account}: 190" in caplog.text
 
@@ -97,8 +108,9 @@ def test_a_failed_account_is_skipped_and_keeps_its_rows(wh, world, registry, cap
 def test_every_account_failing_fails_the_run_and_leaves_the_table(wh, world, registry):
     run(wh, world, DAY1, Dv360Collector)
     before = wh.query("SELECT * FROM bronze_dv360_io_daily ORDER BY ALL")
-    faults = FaultInjector({("dv360", a): Always(PlatformError("dv360", 403, "no access"))
-                            for a in accounts(world, "dv360")})
+    faults = FaultInjector(
+        {("dv360", a): Always(PlatformError("dv360", 403, "no access")) for a in accounts(world, "dv360")}
+    )
     with pytest.raises(RuntimeError, match="every account failed; skipped: .*403"):
         run(wh, world, DAY2, Dv360Collector, faults)
     assert wh.query("SELECT * FROM bronze_dv360_io_daily ORDER BY ALL") == before
@@ -110,8 +122,10 @@ def test_an_empty_registry_fails_the_run(wh, world):
 
 
 def test_an_account_unknown_to_the_platform_is_skipped_with_403(wh, world, registry):
-    wh.execute("INSERT INTO config_platform_accounts VALUES ('google_ads', '1000000001', 'Gone', 'ADV999', "
-               "'Gone', NULL, TRUE, TIMESTAMP '2026-09-01 00:00:00')")
+    wh.execute(
+        "INSERT INTO config_platform_accounts VALUES ('google_ads', '1000000001', 'Gone', 'ADV999', "
+        "'Gone', NULL, TRUE, TIMESTAMP '2026-09-01 00:00:00')"
+    )
     summary = run(wh, world, DAY2, GoogleAdsCollector)
     assert {k: v.status for k, v in summary.skipped.items()} == {"1000000001": 403}
 

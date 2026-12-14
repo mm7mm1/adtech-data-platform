@@ -121,8 +121,9 @@ class Delivery:
 
 
 class World:
-    def __init__(self, seed: int = 7, n_advertisers: int = 5,
-                 start: date = date(2026, 9, 1), end: date = date(2026, 12, 31)):
+    def __init__(
+        self, seed: int = 7, n_advertisers: int = 5, start: date = date(2026, 9, 1), end: date = date(2026, 12, 31)
+    ):
         if not 1 <= n_advertisers <= len(BRANDS):
             raise ValueError(f"n_advertisers must be 1..{len(BRANDS)}")
         self.seed, self.start, self.end = seed, start, end
@@ -143,13 +144,21 @@ class World:
         rng = stable_rng(self.seed, "plan", adv.code)
         span = (self.end - self.start).days + 1
         # An always-on line per platform keeps every account delivering every day.
-        lines = [(p, "AlwaysOn", self.start, self.end, float(rng.choice([9000, 15000, 24000])))
-                 for p in BUYING_PLATFORMS]
+        lines = [
+            (p, "AlwaysOn", self.start, self.end, float(rng.choice([9000, 15000, 24000]))) for p in BUYING_PLATFORMS
+        ]
         for _ in range(rng.randint(2, 4)):
             begin = self.start + timedelta(days=rng.randint(0, span - 30))
             finish = min(begin + timedelta(days=rng.randint(14, 45)), self.end)
-            lines.append((rng.choice(BUYING_PLATFORMS), rng.choice(OBJECTIVES), begin, finish,
-                          float(rng.choice([8000, 12000, 20000, 35000]))))
+            lines.append(
+                (
+                    rng.choice(BUYING_PLATFORMS),
+                    rng.choice(OBJECTIVES),
+                    begin,
+                    finish,
+                    float(rng.choice([8000, 12000, 20000, 35000])),
+                )
+            )
         for platform, objective, begin, finish, budget in lines:
             cpm = ECONOMICS[platform][0]
             line = PlanLine(
@@ -168,13 +177,29 @@ class World:
             # A test campaign the buyer named without a plan line.
             platform = rng.choice(BUYING_PLATFORMS)
             begin = self.start + timedelta(days=rng.randint(0, span - 20))
-            self._add(adv, platform, f"{adv.code}_Test_{rng.choice(['Creative', 'Audience', 'Landing'])}",
-                      begin, begin + timedelta(days=rng.randint(5, 15)), rng.uniform(40, 90), None, rng)
+            self._add(
+                adv,
+                platform,
+                f"{adv.code}_Test_{rng.choice(['Creative', 'Audience', 'Landing'])}",
+                begin,
+                begin + timedelta(days=rng.randint(5, 15)),
+                rng.uniform(40, 90),
+                None,
+                rng,
+            )
         if rng.random() < 0.4:
             # A typo in the plan line id: the convention is followed, the line does not exist.
             platform = rng.choice(BUYING_PLATFORMS)
-            self._add(adv, platform, f"{adv.code}_{self.start.year}Q4_Traffic_PL{rng.randint(9000, 9999)}",
-                      self.start, self.end, rng.uniform(30, 60), None, rng)
+            self._add(
+                adv,
+                platform,
+                f"{adv.code}_{self.start.year}Q4_Traffic_PL{rng.randint(9000, 9999)}",
+                self.start,
+                self.end,
+                rng.uniform(30, 60),
+                None,
+                rng,
+            )
 
     def _campaigns_for(self, line: PlanLine, rng: random.Random) -> None:
         audiences = ["Prospecting", "Retargeting"][: rng.randint(1, 2)]
@@ -190,16 +215,18 @@ class World:
             self._add(line.advertiser, line.platform, name, line.flight_start, min(end, self.end), daily, line, rng)
 
     def _add(self, adv, platform, name, start, end, daily, line, rng) -> None:
-        self.campaigns.append(Campaign(
-            campaign_id=_digits(rng, CAMPAIGN_ID_DIGITS[platform]),
-            platform=platform,
-            advertiser=adv,
-            name=name,
-            start=start,
-            end=end,
-            daily_budget_usd=round(daily, 2),
-            plan_line=line,
-        ))
+        self.campaigns.append(
+            Campaign(
+                campaign_id=_digits(rng, CAMPAIGN_ID_DIGITS[platform]),
+                platform=platform,
+                advertiser=adv,
+                name=name,
+                start=start,
+                end=end,
+                daily_budget_usd=round(daily, 2),
+                plan_line=line,
+            )
+        )
 
     # -- lookups ---------------------------------------------------------------
 
@@ -210,8 +237,9 @@ class World:
         return [c for c in self.campaigns if c.platform == platform and c.account_id == account_id]
 
     def cm_campaigns(self, cm_advertiser_id: str) -> list[Campaign]:
-        return [c for c in self.campaigns
-                if c.platform in CM_TRACKED and c.advertiser.accounts["cm360"] == cm_advertiser_id]
+        return [
+            c for c in self.campaigns if c.platform in CM_TRACKED and c.advertiser.accounts["cm360"] == cm_advertiser_id
+        ]
 
     def report_id(self, platform: str, account_id: str) -> str:
         return _digits(stable_rng(self.seed, "report", platform, account_id), 10)
@@ -245,8 +273,9 @@ class World:
         conversions = int(clicks * cvr * rng.uniform(0.5, 1.5))
         return Delivery(impressions, clicks, round(cost, 2), conversions)
 
-    def reported(self, campaign: Campaign, day: date, today: date,
-                 maturity: dict[int, float] = DELIVERY_MATURITY) -> Delivery | None:
+    def reported(
+        self, campaign: Campaign, day: date, today: date, maturity: dict[int, float] = DELIVERY_MATURITY
+    ) -> Delivery | None:
         """What a platform answers for `day` when asked on `today`."""
         age = (today - day).days
         if age < 1:
@@ -274,24 +303,45 @@ class World:
 
     def plan_sheet(self) -> list[list[str]]:
         """The media plan as a planner keeps it in a spreadsheet, cells as text."""
-        rows = [["Plan line", "Advertiser", "Platform", "Objective", "Flight start", "Flight end",
-                 "Budget, USD", "Planned impressions"]]
+        rows = [
+            [
+                "Plan line",
+                "Advertiser",
+                "Platform",
+                "Objective",
+                "Flight start",
+                "Flight end",
+                "Budget, USD",
+                "Planned impressions",
+            ]
+        ]
         previous = None
         for line in self.plan_lines:
             if previous and previous != line.advertiser:
                 rows.append([])  # planners leave a spacer row between clients
             previous = line.advertiser
-            rows.append([
-                line.plan_line_id,
-                line.advertiser.name,
-                PLATFORM_LABELS[line.platform],
-                line.objective,
-                line.flight_start.strftime("%d.%m.%Y"),
-                line.flight_end.strftime("%d.%m.%Y"),
-                f"{line.budget_usd:,.2f}",
-                f"{line.planned_impressions:,.0f}",
-            ])
-        rows.append(["", "Total", "", "", "", "",
-                     f"{sum(l.budget_usd for l in self.plan_lines):,.2f}",
-                     f"{sum(l.planned_impressions for l in self.plan_lines):,.0f}"])
+            rows.append(
+                [
+                    line.plan_line_id,
+                    line.advertiser.name,
+                    PLATFORM_LABELS[line.platform],
+                    line.objective,
+                    line.flight_start.strftime("%d.%m.%Y"),
+                    line.flight_end.strftime("%d.%m.%Y"),
+                    f"{line.budget_usd:,.2f}",
+                    f"{line.planned_impressions:,.0f}",
+                ]
+            )
+        rows.append(
+            [
+                "",
+                "Total",
+                "",
+                "",
+                "",
+                "",
+                f"{sum(line.budget_usd for line in self.plan_lines):,.2f}",
+                f"{sum(line.planned_impressions for line in self.plan_lines):,.0f}",
+            ]
+        )
         return rows

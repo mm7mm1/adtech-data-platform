@@ -46,16 +46,18 @@ def parse_report(text: str, account_id: str) -> list[dict[str, Any]]:
             break  # the blank line before "Report Time:" and the rest of the footer
         if not record[index["date"]]:
             continue  # totals
-        rows.append({
-            "date": datetime.strptime(record[index["date"]], "%Y/%m/%d").date(),
-            "account_id": account_id,
-            "insertion_order_id": record[index["insertion_order_id"]],
-            "insertion_order": record[index["insertion_order"]],
-            "currency": record[index["currency"]],
-            "impressions": int(record[index["impressions"]]),
-            "clicks": int(record[index["clicks"]]),
-            "revenue": float(record[index["revenue"]]),
-        })
+        rows.append(
+            {
+                "date": datetime.strptime(record[index["date"]], "%Y/%m/%d").date(),
+                "account_id": account_id,
+                "insertion_order_id": record[index["insertion_order_id"]],
+                "insertion_order": record[index["insertion_order"]],
+                "currency": record[index["currency"]],
+                "impressions": int(record[index["impressions"]]),
+                "clicks": int(record[index["clicks"]]),
+                "revenue": float(record[index["revenue"]]),
+            }
+        )
     return rows
 
 

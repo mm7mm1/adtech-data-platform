@@ -55,8 +55,9 @@ class TikTokCollector(AccountCollector):
     def fetch_account(self, account: Account, start: date, end: date) -> list[dict[str, Any]]:
         rows, page = [], 1
         while True:
-            data = check_response(self.api.integrated_report(
-                account.account_id, start.isoformat(), end.isoformat(), page=page))
+            data = check_response(
+                self.api.integrated_report(account.account_id, start.isoformat(), end.isoformat(), page=page)
+            )
             rows += [parse_row(item, account.account_id) for item in data["list"]]
             if page >= data["page_info"]["total_page"]:
                 return rows

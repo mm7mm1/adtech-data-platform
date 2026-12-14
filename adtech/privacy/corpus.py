@@ -6,7 +6,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from importlib.resources import files
-from itertools import combinations
+from itertools import combinations, pairwise
 
 SOURCE = "https://github.com/Nannigalaxy/PII-synthetic_dataset"
 REVISION = "e776265d92426ab9ef11f7bea3b9989addc39b63"
@@ -53,7 +53,7 @@ def curate(rows: list[dict]) -> tuple[list[Example], int]:
             entities.add(normalize(entity))
         else:
             spans = sorted(set(spans))
-            if all(left.end <= right.start for left, right in zip(spans, spans[1:])):
+            if all(left.end <= right.start for left, right in pairwise(spans)):
                 examples.append(Example(content, tuple(spans), frozenset(entities - {""})))
                 continue
         rejected += 1
@@ -63,9 +63,9 @@ def curate(rows: list[dict]) -> tuple[list[Example], int]:
 def template_shingles(example: Example) -> set[tuple[str, ...]]:
     masked = example.text
     for span in reversed(example.spans):
-        masked = masked[:span.start] + " ENTITY " + masked[span.end:]
+        masked = masked[: span.start] + " ENTITY " + masked[span.end :]
     words = normalize(masked).split()
-    return {tuple(words[i:i + 3]) for i in range(max(1, len(words) - 2))}
+    return {tuple(words[i : i + 3]) for i in range(max(1, len(words) - 2))}
 
 
 def grouped_split(examples: list[Example]) -> dict[str, list[Example]]:
@@ -87,7 +87,7 @@ def grouped_split(examples: list[Example]) -> dict[str, list[Example]]:
         raise ValueError("Too few independent groups for train, validation and test")
     ordered = sorted(components, key=lambda group: (-len(group), min(exact[i] for i in group), min(group)))
     counts = {name: 0 for name in SPLITS}
-    targets = dict(zip(SPLITS, (0.8, 0.1, 0.1)))
+    targets = dict(zip(SPLITS, (0.8, 0.1, 0.1), strict=True))
     result = {name: [] for name in SPLITS}
     for n, group in enumerate(ordered):
         available = [name for name in SPLITS if not result[name]]

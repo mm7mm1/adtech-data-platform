@@ -46,16 +46,23 @@ MEDIA_SOURCES = (
 )
 
 MODELS: tuple[Model, ...] = (
-    Model("silver_fx_rates", ("bronze_fx_rates_daily",),
-          checks=(("every day has a rate", "units_per_usd IS NULL"),)),
+    Model("silver_fx_rates", ("bronze_fx_rates_daily",), checks=(("every day has a rate", "units_per_usd IS NULL"),)),
     Model("silver_media_plan", ("bronze_sheets_media_plan",)),
-    Model("silver_media_daily", (*MEDIA_SOURCES, "config_platform_accounts", "silver_fx_rates"),
-          checks=(("spend converts to USD", "cost_usd IS NULL"),
-                  ("every account is in the registry", "advertiser_id IS NULL"))),
+    Model(
+        "silver_media_daily",
+        (*MEDIA_SOURCES, "config_platform_accounts", "silver_fx_rates"),
+        checks=(
+            ("spend converts to USD", "cost_usd IS NULL"),
+            ("every account is in the registry", "advertiser_id IS NULL"),
+        ),
+    ),
     Model("silver_conversions_daily", ("bronze_cm360_conversions_daily", "config_platform_accounts")),
     Model("gold_plan_line_daily", ("silver_media_daily", "silver_conversions_daily", "silver_media_plan")),
-    Model("gold_pacing", ("gold_plan_line_daily", "silver_media_plan"),
-          checks=(("pacing status is known", "status IS NULL"),)),
+    Model(
+        "gold_pacing",
+        ("gold_plan_line_daily", "silver_media_plan"),
+        checks=(("pacing status is known", "status IS NULL"),),
+    ),
     Model("gold_unmapped_spend", ("silver_media_daily", "silver_media_plan"), allow_empty=True),
 )
 
@@ -77,8 +84,10 @@ class BuildSummary:
     def line(self) -> str:
         text = f"built {len(self.built)} tables"
         if self.stale_sources:
-            stale = ", ".join(f"{t} - last load {ts:%Y-%m-%d}" if ts else f"{t} - never loaded"
-                              for t, ts in sorted(self.stale_sources.items()))
+            stale = ", ".join(
+                f"{t} - last load {ts:%Y-%m-%d}" if ts else f"{t} - never loaded"
+                for t, ts in sorted(self.stale_sources.items())
+            )
             text += f"; stale sources: {stale}"
         if self.failed:
             text += "; failed: " + ", ".join(f"{n}: {e}" for n, e in self.failed.items())

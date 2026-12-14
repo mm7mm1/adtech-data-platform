@@ -13,7 +13,7 @@ import hashlib
 import random
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from email import message_from_bytes, policy
 from email.headerregistry import Address
 from email.message import EmailMessage
@@ -21,20 +21,81 @@ from email.utils import format_datetime
 from pathlib import Path
 from string import Formatter
 
-FIRST = ("Alice", "Robert", "Maria", "Daniel", "Priya", "Tomasz", "Elena", "Kwame", "Sofia", "Lucas",
-         "Hannah", "Mateo", "Ingrid", "Omar", "Chloe", "Viktor", "Amara", "Jonas", "Leila", "Samuel",
-         "Nadia", "Felix", "Yuki", "Arjun", "Freya", "Diego", "Zara", "Henrik")
-LAST = ("Johnson", "Okafor", "Lindqvist", "Moreau", "Novak", "Fernandes", "Tanaka", "Brennan",
-        "Kowalski", "Haddad", "Petrov", "Alvarez", "Fischer", "Mensah", "Rossi", "Nakamura", "Dubois",
-        "Sato", "Keller", "Varga", "Osei", "Larsen", "Quinn", "Mehta", "Costa", "Weber", "Ivanova",
-        "Hughes")
+FIRST = (
+    "Alice",
+    "Robert",
+    "Maria",
+    "Daniel",
+    "Priya",
+    "Tomasz",
+    "Elena",
+    "Kwame",
+    "Sofia",
+    "Lucas",
+    "Hannah",
+    "Mateo",
+    "Ingrid",
+    "Omar",
+    "Chloe",
+    "Viktor",
+    "Amara",
+    "Jonas",
+    "Leila",
+    "Samuel",
+    "Nadia",
+    "Felix",
+    "Yuki",
+    "Arjun",
+    "Freya",
+    "Diego",
+    "Zara",
+    "Henrik",
+)
+LAST = (
+    "Johnson",
+    "Okafor",
+    "Lindqvist",
+    "Moreau",
+    "Novak",
+    "Fernandes",
+    "Tanaka",
+    "Brennan",
+    "Kowalski",
+    "Haddad",
+    "Petrov",
+    "Alvarez",
+    "Fischer",
+    "Mensah",
+    "Rossi",
+    "Nakamura",
+    "Dubois",
+    "Sato",
+    "Keller",
+    "Varga",
+    "Osei",
+    "Larsen",
+    "Quinn",
+    "Mehta",
+    "Costa",
+    "Weber",
+    "Ivanova",
+    "Hughes",
+)
 INTERNAL_DOMAIN = "example.com"
 EXTERNAL_DOMAINS = ("example.org", "example.net")
 PHONE_FORMATS = ("+1 202-555-{n:04d}", "(202) 555-{n:04d}", "202.555.{n:04d}")
-START = datetime(2026, 9, 1, 8, 0, tzinfo=timezone.utc)
+START = datetime(2026, 9, 1, 8, 0, tzinfo=UTC)
 
-SUBJECTS = ("Q3 budget review", "Vendor contract", "Audit preparation", "Campaign invoices",
-            "Hiring plan", "Office move", "Forecast update", "Board deck")
+SUBJECTS = (
+    "Q3 budget review",
+    "Vendor contract",
+    "Audit preparation",
+    "Campaign invoices",
+    "Hiring plan",
+    "Office move",
+    "Forecast update",
+    "Board deck",
+)
 GREETINGS = ("Hi {first},", "Hello {first},", "{first} -")
 MENTIONS = (
     "Can you send the Q3 numbers to {name} ({email}) before Friday?",
@@ -55,25 +116,33 @@ SIGNATURES = ("Thanks,\n{first}", "Best regards,\n{name}\n{phone}", "-- {lower}"
 # Sent to several people one by one: near-duplicates in separate threads, which a split by
 # thread alone puts on both sides.
 BROADCASTS = (
-    ("Planning offsite",
-     "The planning offsite is confirmed for the second week of November at the Lisbon office. "
-     "Travel requests go through {name} ({email}) by Friday, and anything urgent can go to {phone}. "
-     "Please bring the draft budget for your team, the list of open hires and one slide on the "
-     "risks you see for next quarter. Agenda and room details will follow next week."),
-    ("Security training",
-     "Annual security training is due by the end of the month. The course takes about forty "
-     "minutes and covers phishing, password managers and how to report a lost laptop. If the link "
-     "does not work for you, {name} from the vendor can reset your access at {email} or {phone}. "
-     "Completion is tracked and reported to the audit committee."),
-    ("New expense policy",
-     "From next month travel and client entertainment go through the new expense policy. Receipts "
-     "above fifty dollars need a photo in the app within seven days, and hotel bookings above the "
-     "city cap need approval from your budget owner first. Questions about the rollout go to "
-     "{name} at {email}. The full policy is in the handbook under finance."),
+    (
+        "Planning offsite",
+        "The planning offsite is confirmed for the second week of November at the Lisbon office. "
+        "Travel requests go through {name} ({email}) by Friday, and anything urgent can go to {phone}. "
+        "Please bring the draft budget for your team, the list of open hires and one slide on the "
+        "risks you see for next quarter. Agenda and room details will follow next week.",
+    ),
+    (
+        "Security training",
+        "Annual security training is due by the end of the month. The course takes about forty "
+        "minutes and covers phishing, password managers and how to report a lost laptop. If the link "
+        "does not work for you, {name} from the vendor can reset your access at {email} or {phone}. "
+        "Completion is tracked and reported to the audit committee.",
+    ),
+    (
+        "New expense policy",
+        "From next month travel and client entertainment go through the new expense policy. Receipts "
+        "above fifty dollars need a photo in the app within seven days, and hotel bookings above the "
+        "city cap need approval from your budget owner first. Questions about the rollout go to "
+        "{name} at {email}. The full policy is in the handbook under finance.",
+    ),
 )
-NOTIFICATION = ("Expense report approved",
-                "Your expense report for October has been approved and will be paid with the next "
-                "payroll run. No action is needed.")
+NOTIFICATION = (
+    "Expense report approved",
+    "Your expense report for October has been approved and will be paid with the next "
+    "payroll run. No action is needed.",
+)
 SYSTEM_SENDER = ("", "noreply@example.com")
 
 QUOTE_START = re.compile(r"^(-{2,}\s*Original Message\s*-{2,}|On .+ wrote:)$", re.IGNORECASE)
@@ -136,9 +205,13 @@ class _Sent:
 
 
 def _fill(template: str, person: Person, rng: random.Random, truth: list) -> str:
-    values = {"name": ("PERSON", person.name), "first": ("PERSON", person.first),
-              "lower": ("PERSON", person.first.lower()), "email": ("EMAIL_ADDRESS", person.email),
-              "phone": ("PHONE_NUMBER", rng.choice(PHONE_FORMATS).format(n=person.line))}
+    values = {
+        "name": ("PERSON", person.name),
+        "first": ("PERSON", person.first),
+        "lower": ("PERSON", person.first.lower()),
+        "email": ("EMAIL_ADDRESS", person.email),
+        "phone": ("PHONE_NUMBER", rng.choice(PHONE_FORMATS).format(n=person.line)),
+    }
     used = {name for _, name, _, _ in Formatter().parse(template) if name}
     truth.extend(values[name] for name in sorted(used))
     return template.format(**{name: values[name][1] for name in used})
@@ -146,14 +219,15 @@ def _fill(template: str, person: Person, rng: random.Random, truth: list) -> str
 
 def _quote(previous: _Sent, outlook: bool) -> str:
     if outlook:
-        return ("\n\n-----Original Message-----\n"
-                f"From: {previous.sender[0]}\n"
-                f"Sent: {previous.at:%A, %B %d, %Y %I:%M %p}\n"
-                f"To: {'; '.join(name for name, _ in previous.to)}\n"
-                f"Subject: {previous.subject}\n\n{previous.body}")
+        return (
+            "\n\n-----Original Message-----\n"
+            f"From: {previous.sender[0]}\n"
+            f"Sent: {previous.at:%A, %B %d, %Y %I:%M %p}\n"
+            f"To: {'; '.join(name for name, _ in previous.to)}\n"
+            f"Subject: {previous.subject}\n\n{previous.body}"
+        )
     quoted = "\n".join(f"> {line}" if line else ">" for line in previous.body.splitlines())
-    return (f"\n\nOn {format_datetime(previous.at)}, {previous.sender[0]} <{previous.sender[1]}> "
-            f"wrote:\n{quoted}")
+    return f"\n\nOn {format_datetime(previous.at)}, {previous.sender[0]} <{previous.sender[1]}> wrote:\n{quoted}"
 
 
 def _render(sent: _Sent, html: bool = False) -> bytes:
@@ -182,8 +256,10 @@ def mailbox(seed: int = 5, threads: int = 80, internal: int = 16, external: int 
     rng = random.Random(seed)
     firsts, lasts = rng.sample(FIRST, internal + external), rng.sample(LAST, internal + external)
     lines = rng.sample(range(100, 200), internal + external)
-    people = [Person(f, l, INTERNAL_DOMAIN if i < internal else rng.choice(EXTERNAL_DOMAINS), n)
-              for i, (f, l, n) in enumerate(zip(firsts, lasts, lines))]
+    people = [
+        Person(first, last, INTERNAL_DOMAIN if i < internal else rng.choice(EXTERNAL_DOMAINS), n)
+        for i, (first, last, n) in enumerate(zip(firsts, lasts, lines, strict=True))
+    ]
     staff = people[:internal]
     box = Mailbox({}, {}, people)
     counters: dict[str, int] = {}
@@ -205,11 +281,17 @@ def mailbox(seed: int = 5, threads: int = 80, internal: int = 16, external: int 
     def compose(sender: Person, recipients: list[Person]) -> tuple[str, list]:
         truth: list = []
         others = [p for p in people if p not in recipients and p != sender]
-        lines = [_fill(rng.choice(MENTIONS), rng.choice(others), rng, truth)
-                 if rng.random() < 0.6 else rng.choice(FILLER)
-                 for _ in range(rng.randint(1, 3))]
-        body = "\n\n".join([_fill(rng.choice(GREETINGS), recipients[0], rng, truth), " ".join(lines),
-                            _fill(rng.choice(SIGNATURES), sender, rng, truth)])
+        lines = [
+            _fill(rng.choice(MENTIONS), rng.choice(others), rng, truth) if rng.random() < 0.6 else rng.choice(FILLER)
+            for _ in range(rng.randint(1, 3))
+        ]
+        body = "\n\n".join(
+            [
+                _fill(rng.choice(GREETINGS), recipients[0], rng, truth),
+                " ".join(lines),
+                _fill(rng.choice(SIGNATURES), sender, rng, truth),
+            ]
+        )
         return body, truth
 
     for _ in range(threads):
@@ -220,8 +302,14 @@ def mailbox(seed: int = 5, threads: int = 80, internal: int = 16, external: int 
         for _ in range(rng.randint(1, 5)):
             to = [p for p in participants if p != sender]
             body, truth = compose(sender, to)
-            sent = _Sent(message_id(sender.domain), sender.address, [p.address for p in to],
-                         subject if previous is None else f"RE: {subject}", at, body)
+            sent = _Sent(
+                message_id(sender.domain),
+                sender.address,
+                [p.address for p in to],
+                subject if previous is None else f"RE: {subject}",
+                at,
+                body,
+            )
             if previous is not None:
                 sent.body += _quote(previous, outlook)
                 sent.references = previous.references + [previous.message_id]
@@ -238,16 +326,35 @@ def mailbox(seed: int = 5, threads: int = 80, internal: int = 16, external: int 
             truth = list(shared)
             greeting = _fill("Hi {first},", recipient, rng, truth)
             signature = _fill("Best regards,\n{name}", sender, rng, truth)
-            deliver(_Sent(message_id(sender.domain), sender.address, [recipient.address], subject, at,
-                          f"{greeting}\n\n{paragraph}\n\n{signature}"), truth)
+            deliver(
+                _Sent(
+                    message_id(sender.domain),
+                    sender.address,
+                    [recipient.address],
+                    subject,
+                    at,
+                    f"{greeting}\n\n{paragraph}\n\n{signature}",
+                ),
+                truth,
+            )
 
     for recipient in rng.sample(staff, 6):
         at = START + timedelta(hours=rng.randint(0, 24 * 90))
-        deliver(_Sent(message_id(INTERNAL_DOMAIN), SYSTEM_SENDER, [recipient.address],
-                      NOTIFICATION[0], at, NOTIFICATION[1]), [])
+        deliver(
+            _Sent(
+                message_id(INTERNAL_DOMAIN), SYSTEM_SENDER, [recipient.address], NOTIFICATION[0], at, NOTIFICATION[1]
+            ),
+            [],
+        )
 
-    newsletter = _Sent(message_id("example.org"), ("", "news@example.org"), [staff[0].address],
-                       "Industry digest", START, "This week in procurement.")
+    newsletter = _Sent(
+        message_id("example.org"),
+        ("", "news@example.org"),
+        [staff[0].address],
+        "Industry digest",
+        START,
+        "This week in procurement.",
+    )
     deliver(newsletter, [], html=True)
     box.files["maildir/desktop.ini"] = b"[.ShellClassInfo]\r\nIconResource=imageres.dll,-3\r\n"
     return box
@@ -278,9 +385,15 @@ def parse(raw: bytes) -> Message:
     message_id = str(msg["Message-ID"]).strip()
     references = str(msg["References"] or msg["In-Reply-To"] or message_id).split()
     date = msg["Date"].datetime if msg["Date"] else None
-    return Message(message_id, references[0], f"{date:%Y-%m}" if date else "", people("From")[0],
-                   people("To") + people("Cc"), str(msg["Subject"] or ""),
-                   strip_quoted(part.get_content()))
+    return Message(
+        message_id,
+        references[0],
+        f"{date:%Y-%m}" if date else "",
+        people("From")[0],
+        people("To") + people("Cc"),
+        str(msg["Subject"] or ""),
+        strip_quoted(part.get_content()),
+    )
 
 
 def load_mailbox(root: Path) -> tuple[list[Message], dict]:
@@ -299,5 +412,9 @@ def load_mailbox(root: Path) -> tuple[list[Message], dict]:
             quarantine.append({"sha256": hashlib.sha256(raw).hexdigest(), "reason": exc.reason})
             continue
         copies += unique[message.message_id] is not message
-    return list(unique.values()), {"files": files, "unique_messages": len(unique),
-                                   "duplicate_copies": copies, "quarantine": quarantine}
+    return list(unique.values()), {
+        "files": files,
+        "unique_messages": len(unique),
+        "duplicate_copies": copies,
+        "quarantine": quarantine,
+    }

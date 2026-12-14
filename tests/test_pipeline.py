@@ -27,7 +27,7 @@ def test_freshness_flags_only_what_fell_behind(wh):
     checks = [FreshnessCheck("fresh"), FreshnessCheck("behind"), FreshnessCheck("weekend_fx", max_lag_days=3),
               FreshnessCheck("missing")]
     lagging = lagging_tables(wh, TODAY, checks)
-    assert [(l.table, l.lag_days) for l in lagging] == [("behind", 3), ("missing", None)]
+    assert [(lag.table, lag.lag_days) for lag in lagging] == [("behind", 3), ("missing", None)]
 
 
 def test_demo_command_runs_end_to_end(tmp_path, capsys):

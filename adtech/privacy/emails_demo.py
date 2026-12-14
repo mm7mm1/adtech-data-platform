@@ -145,7 +145,7 @@ def curate(records: list[Record], seed: int = SEED) -> tuple[dict[str, list[Reco
 
     shuffled = random.Random(seed).sample(records, len(records))
     cut = (int(len(shuffled) * 0.8), int(len(shuffled) * 0.9))
-    naive = dict(zip(SPLITS, (shuffled[:cut[0]], shuffled[cut[0]:cut[1]], shuffled[cut[1]:])))
+    naive = dict(zip(SPLITS, (shuffled[:cut[0]], shuffled[cut[0]:cut[1]], shuffled[cut[1]:]), strict=True))
 
     def rows(split: dict[str, list[Record]]) -> list[tuple[str, str, str]]:
         return [(name, r.thread, r.text) for name, part in split.items() for r in part]

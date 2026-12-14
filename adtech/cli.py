@@ -40,7 +40,7 @@ def _table(rows: list[dict[str, Any]], columns: list[tuple[str, str, str]]) -> s
     numeric = [spec not in ("", "s") for _, _, spec in columns]
 
     def fmt(values):
-        return "  ".join(v.rjust(w) if n else v.ljust(w) for v, w, n in zip(values, widths, numeric))
+        return "  ".join(v.rjust(w) if n else v.ljust(w) for v, w, n in zip(values, widths, numeric, strict=True))
 
     return "\n".join([fmt([t for _, t, _ in columns]), fmt(["-" * w for w in widths]), *map(fmt, cells)])
 
@@ -56,8 +56,8 @@ def print_report(wh: Warehouse, today: date, out=None) -> None:
         layers[layer] += 1
         row_counts[layer] += wh.row_count(table)
     print(f"\nWarehouse {wh.path}, as of {today}\n", file=out)
-    print(_table([{"layer": l, "tables": layers[l], "rows": row_counts[l]}
-                  for l in ("config", "bronze", "silver", "gold") if l in layers],
+    print(_table([{"layer": layer, "tables": layers[layer], "rows": row_counts[layer]}
+                  for layer in ("config", "bronze", "silver", "gold") if layer in layers],
                  [("layer", "layer", ""), ("tables", "tables", "d"), ("rows", "rows", ",d")]), file=out)
 
     if wh.table_exists("gold_pacing"):
@@ -85,7 +85,7 @@ def print_report(wh: Warehouse, today: date, out=None) -> None:
 
     lagging = lagging_tables(wh, today)
     print("\nFreshness: " + ("every bronze table within its lag" if not lagging else
-                             "; ".join(l.line() for l in lagging)), file=out)
+                             "; ".join(lag.line() for lag in lagging)), file=out)
 
 
 def cmd_demo(args) -> int:

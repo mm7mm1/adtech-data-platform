@@ -106,7 +106,7 @@ HEADER = ["Plan line", "Advertiser", "Platform", "Objective", "Flight start", "F
 def test_plan_sheet_of_the_world_parses_whole(world):
     values = SheetsApi(world, date(2026, 11, 1)).values("plan", "A1:H")["values"]
     rows = parse_plan(values)
-    assert [r["plan_line_id"] for r in rows] == [l.plan_line_id for l in world.plan_lines]
+    assert [r["plan_line_id"] for r in rows] == [line.plan_line_id for line in world.plan_lines]
     assert rows[0]["budget_usd"] == world.plan_lines[0].budget_usd
 
 

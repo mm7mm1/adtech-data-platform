@@ -13,7 +13,7 @@ import hashlib
 import random
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from email import message_from_bytes, policy
 from email.headerregistry import Address
 from email.message import EmailMessage
@@ -31,7 +31,7 @@ LAST = ("Johnson", "Okafor", "Lindqvist", "Moreau", "Novak", "Fernandes", "Tanak
 INTERNAL_DOMAIN = "example.com"
 EXTERNAL_DOMAINS = ("example.org", "example.net")
 PHONE_FORMATS = ("+1 202-555-{n:04d}", "(202) 555-{n:04d}", "202.555.{n:04d}")
-START = datetime(2026, 9, 1, 8, 0, tzinfo=timezone.utc)
+START = datetime(2026, 9, 1, 8, 0, tzinfo=UTC)
 
 SUBJECTS = ("Q3 budget review", "Vendor contract", "Audit preparation", "Campaign invoices",
             "Hiring plan", "Office move", "Forecast update", "Board deck")
@@ -182,8 +182,8 @@ def mailbox(seed: int = 5, threads: int = 80, internal: int = 16, external: int 
     rng = random.Random(seed)
     firsts, lasts = rng.sample(FIRST, internal + external), rng.sample(LAST, internal + external)
     lines = rng.sample(range(100, 200), internal + external)
-    people = [Person(f, l, INTERNAL_DOMAIN if i < internal else rng.choice(EXTERNAL_DOMAINS), n)
-              for i, (f, l, n) in enumerate(zip(firsts, lasts, lines))]
+    people = [Person(first, last, INTERNAL_DOMAIN if i < internal else rng.choice(EXTERNAL_DOMAINS), n)
+              for i, (first, last, n) in enumerate(zip(firsts, lasts, lines, strict=True))]
     staff = people[:internal]
     box = Mailbox({}, {}, people)
     counters: dict[str, int] = {}

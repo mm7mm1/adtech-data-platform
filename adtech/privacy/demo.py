@@ -15,9 +15,10 @@ ENTITIES = sorted(LABELS.values())
 
 
 def pdf_bytes(pages: list[str]) -> bytes:
+    from xml.sax.saxutils import escape
+
     from reportlab.lib.styles import getSampleStyleSheet
     from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate
-    from xml.sax.saxutils import escape
 
     output = io.BytesIO()
     style = getSampleStyleSheet()["Normal"]

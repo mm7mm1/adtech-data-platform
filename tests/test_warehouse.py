@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta
 
+import duckdb
 import pytest
 
 from adtech.warehouse import SchemaMismatch
@@ -65,7 +66,7 @@ def test_a_failing_insert_rolls_the_delete_back(wh):
     before = snapshot(wh)
     bad = rows("a", date(2026, 10, 8), date(2026, 10, 10), 2)
     bad[-1]["value"] = "not a number"
-    with pytest.raises(Exception):
+    with pytest.raises(duckdb.Error):
         wh.replace_window("t", SCHEMA, bad, start=date(2026, 10, 8), end=date(2026, 10, 10), loaded_at=DAY2)
     assert snapshot(wh) == before
 

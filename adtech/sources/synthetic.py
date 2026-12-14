@@ -292,6 +292,6 @@ class World:
                 f"{line.planned_impressions:,.0f}",
             ])
         rows.append(["", "Total", "", "", "", "",
-                     f"{sum(l.budget_usd for l in self.plan_lines):,.2f}",
-                     f"{sum(l.planned_impressions for l in self.plan_lines):,.0f}"])
+                     f"{sum(line.budget_usd for line in self.plan_lines):,.2f}",
+                     f"{sum(line.planned_impressions for line in self.plan_lines):,.0f}"])
         return rows

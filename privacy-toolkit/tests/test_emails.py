@@ -3,10 +3,10 @@ import re
 
 import pytest
 
-from adtech.privacy.corpus import Span
-from adtech.privacy.dedup import jaccard, near_duplicates, shingles
-from adtech.privacy.email_intake import load_mailbox, mailbox, parse
-from adtech.privacy.emails_demo import (
+from privacy_toolkit.corpus import Span
+from privacy_toolkit.dedup import jaccard, near_duplicates, shingles
+from privacy_toolkit.email_intake import load_mailbox, mailbox, parse
+from privacy_toolkit.emails_demo import (
     check_residuals,
     curate,
     deidentify,
@@ -14,7 +14,7 @@ from adtech.privacy.emails_demo import (
     directory,
     score,
 )
-from adtech.privacy.pseudo import Pseudonymizer, first_name_aliases, pseudonymize
+from privacy_toolkit.pseudo import Pseudonymizer, first_name_aliases, pseudonymize
 
 KEY = b"k" * 32
 
@@ -162,13 +162,13 @@ def test_deny_list_puts_full_names_before_first_names():
 def test_real_cli_writes_a_stable_corpus(tmp_path):
     pytest.importorskip("en_core_web_sm")
     pytest.importorskip("presidio_analyzer")
-    from adtech.cli import main
+    from privacy_toolkit.cli import main
 
     key = tmp_path / "key"
     key.write_bytes(b"0123456789abcdef0123456789abcdef")
     first, second = tmp_path / "a", tmp_path / "b"
-    assert main(["privacy-emails", "--output", str(first), "--key-file", str(key)]) == 0
-    assert main(["privacy-emails", "--output", str(second), "--key-file", str(key)]) == 0
+    assert main(["emails", "--output", str(first), "--key-file", str(key)]) == 0
+    assert main(["emails", "--output", str(second), "--key-file", str(key)]) == 0
     manifest = json.loads((first / "manifest.json").read_text())
     assert manifest["residual_header_identities"] == 0
     assert manifest["leakage"]["grouped_split"]["near_duplicate_pairs_across_splits"] == 0
@@ -176,4 +176,4 @@ def test_real_cli_writes_a_stable_corpus(tmp_path):
     assert with_directory > manifest["detection"]["ner_only"]["PERSON"]["removal_recall"]
     for name in ("train", "validation", "test"):
         assert (first / f"{name}.jsonl").read_bytes() == (second / f"{name}.jsonl").read_bytes()
-    assert main(["privacy-emails", "--output", str(first)]) == 2
+    assert main(["emails", "--output", str(first)]) == 2

@@ -43,3 +43,15 @@ jobs:
       - run: pytest
       - name: Demo
         run: adtech demo --db /tmp/demo.duckdb
+
+  privacy-toolkit:
+    # A separate project that shares the repository (privacy-toolkit/SEPARATION.md); its end-to-end
+    # tests need the spaCy model and skip without it.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e 'privacy-toolkit[dev]'
+      - run: pytest privacy-toolkit/tests

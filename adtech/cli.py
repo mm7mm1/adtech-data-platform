@@ -10,13 +10,11 @@ adtech report
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import sys
 from collections import Counter
 from datetime import date
-from pathlib import Path
 from typing import Any
 
 from adtech.collectors import build_collectors
@@ -170,44 +168,6 @@ def cmd_report(args) -> int:
     return 0
 
 
-def cmd_privacy_demo(args) -> int:
-    from adtech.privacy.demo import run
-
-    try:
-        manifest = run(args.output)
-    except ImportError:
-        print("Install the privacy extra and spaCy model as documented in the README.", file=sys.stderr)
-        return 2
-    except FileExistsError:
-        print("Choose a new output directory.", file=sys.stderr)
-        return 2
-    except RuntimeError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-    print(json.dumps(manifest, indent=2))
-    return 0
-
-
-def cmd_privacy_emails(args) -> int:
-    from adtech.privacy.emails_demo import run
-
-    # Presidio announces every recognizer at INFO, which would bury the manifest on stdout.
-    logging.getLogger("presidio-analyzer").setLevel(logging.WARNING)
-    try:
-        manifest = run(args.output, args.key_file)
-    except ImportError:
-        print("Install the privacy extra and spaCy model as documented in the README.", file=sys.stderr)
-        return 2
-    except FileExistsError:
-        print("Choose a new output directory.", file=sys.stderr)
-        return 2
-    except (RuntimeError, ValueError) as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-    print(json.dumps(manifest, indent=2))
-    return 0
-
-
 def parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", default="adtech.duckdb", help="DuckDB file (default: %(default)s)")
@@ -224,13 +184,6 @@ def parser() -> argparse.ArgumentParser:
     demo.add_argument("--days", type=int, help="days to replay (default: since the synthetic world starts)")
     demo.add_argument("--no-incident", action="store_true", help="a clean last morning")
     demo.set_defaults(func=cmd_demo)
-    privacy = sub.add_parser("privacy-demo", help="run the local document redaction and NER dataset demo")
-    privacy.add_argument("--output", required=True, type=Path, help="new output directory")
-    privacy.set_defaults(func=cmd_privacy_demo, json_logs=False)
-    emails = sub.add_parser("privacy-emails", help="de-identify a synthetic mailbox into a leakage-checked corpus")
-    emails.add_argument("--output", required=True, type=Path, help="new output directory")
-    emails.add_argument("--key-file", type=Path, help="pseudonymization key, 32+ bytes (default: one per run)")
-    emails.set_defaults(func=cmd_privacy_emails, json_logs=False)
     c = sub.add_parser("collect", parents=[common], help="run the collectors once")
     c.add_argument("--mode", choices=[NORMAL, RETRY], default=NORMAL)
     c.add_argument("--only", nargs="+", metavar="COLLECTOR")

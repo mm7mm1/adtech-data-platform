@@ -99,7 +99,7 @@ def grouped_split(examples: list[Example]) -> dict[str, list[Example]]:
 
 
 def load_corpus() -> tuple[dict[str, list[Example]], int]:
-    data = files("adtech.privacy").joinpath("data", "corpus.json").read_bytes()
+    data = files("privacy_toolkit").joinpath("data", "corpus.json").read_bytes()
     if hashlib.sha256(data).hexdigest() != SHA256:
         raise ValueError("OTS dataset checksum mismatch")
     examples, rejected = curate(json.loads(data))

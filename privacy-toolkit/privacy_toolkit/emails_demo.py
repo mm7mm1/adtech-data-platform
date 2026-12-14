@@ -19,10 +19,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from adtech.privacy.corpus import SPLITS, Span, normalize
-from adtech.privacy.dedup import UnionFind, leakage_audit, near_duplicates
-from adtech.privacy.email_intake import Message, load_mailbox, mailbox
-from adtech.privacy.pseudo import TOKEN_HEX, Pseudonymizer, first_name_aliases, merge, pseudonymize, read_key
+from privacy_toolkit.corpus import SPLITS, Span, normalize
+from privacy_toolkit.dedup import UnionFind, leakage_audit, near_duplicates
+from privacy_toolkit.email_intake import Message, load_mailbox, mailbox
+from privacy_toolkit.pseudo import TOKEN_HEX, Pseudonymizer, first_name_aliases, merge, pseudonymize, read_key
 
 SEED = 5
 ENTITIES = ("EMAIL_ADDRESS", "PERSON", "PHONE_NUMBER")
@@ -193,7 +193,7 @@ def presidio_finder(analyzer, deny: list[str]):
 def run(output: Path, key_file: Path | None = None) -> dict:
     import spacy.util
 
-    from adtech.privacy.demo import detector
+    from privacy_toolkit.demo import detector
 
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)

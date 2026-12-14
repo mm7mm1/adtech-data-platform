@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from adtech.privacy.corpus import (
+from privacy_toolkit.corpus import (
     Span,
     curate,
     grouped_split,
@@ -11,7 +11,7 @@ from adtech.privacy.corpus import (
     normalize,
     template_shingles,
 )
-from adtech.privacy.demo import redact
+from privacy_toolkit.demo import redact
 
 
 def test_pinned_dataset_has_no_cross_split_matches():
@@ -66,11 +66,11 @@ def test_real_cli_exports_separate_outputs(tmp_path):
     pytest.importorskip("presidio_analyzer")
     pytest.importorskip("reportlab")
     pytest.importorskip("pypdf")
-    from adtech.cli import main
-    from adtech.privacy.demo import extract_pdf
+    from privacy_toolkit.cli import main
+    from privacy_toolkit.demo import extract_pdf
 
     dest = tmp_path / "demo"
-    assert main(["privacy-demo", "--output", str(dest)]) == 0
+    assert main(["redact-demo", "--output", str(dest)]) == 0
     pdf = extract_pdf((dest / "redacted.pdf").read_bytes())[0]
     assert pdf.strip() == "Contact [REDACTED] at [REDACTED]."
     assert json.loads((dest / "redacted-slack.json").read_text()) == [
@@ -80,5 +80,5 @@ def test_real_cli_exports_separate_outputs(tmp_path):
     assert manifest["quarantine"] == [{"document_id": "pdf-textless", "reason": "no_text_layer"}]
     for name, count in manifest["splits"].items():
         assert len((dest / "synthetic-ner" / f"{name}.jsonl").read_text().splitlines()) == count
-    assert main(["privacy-demo", "--output", str(dest)]) == 2
+    assert main(["redact-demo", "--output", str(dest)]) == 2
     assert json.loads((dest / "manifest.json").read_text()) == manifest

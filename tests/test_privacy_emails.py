@@ -3,10 +3,10 @@ import re
 
 import pytest
 
-from adtech.privacy_corpus import Span
-from adtech.privacy_dedup import jaccard, near_duplicates, shingles
-from adtech.privacy_email import load_mailbox, mailbox, parse
-from adtech.privacy_emails_demo import (
+from adtech.privacy.corpus import Span
+from adtech.privacy.dedup import jaccard, near_duplicates, shingles
+from adtech.privacy.email_intake import load_mailbox, mailbox, parse
+from adtech.privacy.emails_demo import (
     check_residuals,
     curate,
     deidentify,
@@ -14,7 +14,7 @@ from adtech.privacy_emails_demo import (
     directory,
     score,
 )
-from adtech.privacy_pseudo import Pseudonymizer, first_name_aliases, pseudonymize
+from adtech.privacy.pseudo import Pseudonymizer, first_name_aliases, pseudonymize
 
 KEY = b"k" * 32
 

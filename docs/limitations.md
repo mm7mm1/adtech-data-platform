@@ -59,7 +59,8 @@ is a public, synthetic reconstruction and must not touch real APIs or create bil
 
 - **Terraform has not been applied.** `validate` checks it against the provider schema; it does not
   prove the IAM is sufficient or that the jobs start. One apply in a sandbox project would.
-- **The Docker image has not been built** in CI or locally.
+- **The Docker image is built and run, not deployed.** CI and a local run prove it starts and passes
+  the scenarios; no registry push, no Cloud Run execution.
 - **Costs are list-price arithmetic** (December 2026), not bills. Cloud Monitoring alerting pricing
   was not verified and is not in the estimate.
 - **Production figures** in the README describe the original system; nothing here measures them.

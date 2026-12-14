@@ -52,6 +52,7 @@ Choices worth knowing:
 | `lint` | `ruff check`, `ruff format --check` with the version pinned in `pyproject.toml` |
 | `typecheck` | `mypy` against the installed dependencies |
 | `test` (3.11, 3.12) | `pytest`; `adtech demo`; `adtech scenarios`; the migration demo is ready on clean data (exit 0) and blocked by the seeded defects (exit 3) |
+| `image` | The Docker image builds for `linux/amd64`, runs as uid 10001, and passes the scenarios and the demo read-only; nothing is pushed |
 | `terraform` | `fmt -check`, `init -backend=false`, `validate`: no credentials, no plan |
 | `secret-scan` | gitleaks over the full history |
 | `deploy-plan` | Which deployable units the pull request reaches (`python -m adtech.devtools.affected`), written to the job summary |
@@ -86,5 +87,6 @@ module level, minus the other units' entry modules. A change to `pyproject.toml`
 ## Container image
 
 The root `Dockerfile` builds one image for every unit (`python:3.11-slim`, non-root user,
-`ENTRYPOINT ["adtech"]`); the job's arguments select the collector or the build. It has not been
-built in this repository's CI.
+`ENTRYPOINT ["adtech"]`); the job's arguments select the collector or the build. CI builds it for
+`linux/amd64` and runs the scenarios and the demo in it, read-only with a `/tmp` tmpfs; it was also
+built and run locally (arm64 and amd64, Docker 29 on Colima). It is not pushed to any registry.

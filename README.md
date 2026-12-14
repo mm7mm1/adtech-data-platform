@@ -138,9 +138,9 @@ adtech/
   monitoring/        freshness watchdog
   warehouse.py       the bronze write contract (windowed rewrite, scoped writes, atomic swap)
   pipeline.py        the daily schedule as functions; cli.py on top of it
-  privacy_*.py       document redaction, the NER corpus, and mailbox de-identification:
-                     privacy_email (maildir intake), privacy_pseudo (keyed tokens),
-                     privacy_dedup (MinHash/LSH, leakage audit), privacy_emails_demo
+  privacy/           a separate demo, not part of the pipeline: document redaction, the NER
+                     corpus, and mailbox de-identification: email_intake (maildir intake),
+                     pseudo (keyed tokens), dedup (MinHash/LSH, leakage audit), emails_demo
 tests/               hermetic: in-memory DuckDB, no network, no credentials
 docs/                architecture.md, decisions.md
 ```

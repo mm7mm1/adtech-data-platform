@@ -26,7 +26,7 @@ SELECT
     m.date,
     m.impressions,
     m.clicks,
-    ROUND(m.cost_usd, 2) AS cost_usd,
+    m.cost_usd,
     CASE WHEN p.platform IN ('google_ads', 'dv360') THEN COALESCE(s.conversions, 0)
          ELSE COALESCE(m.platform_conversions, 0) END AS conversions,
     CASE WHEN p.platform IN ('google_ads', 'dv360') THEN 'cm360' ELSE p.platform END AS conversion_source

@@ -38,7 +38,7 @@ def test_every_dollar_is_either_in_a_plan_line_or_in_unmapped_spend(loaded):
     silver = loaded.scalar("SELECT SUM(cost_usd) FROM silver_media_daily")
     planned = loaded.scalar("SELECT SUM(cost_usd) FROM gold_plan_line_daily")
     unmapped = loaded.scalar("SELECT SUM(cost_usd) FROM gold_unmapped_spend")
-    assert planned + unmapped == pytest.approx(silver, abs=0.05)
+    assert planned + unmapped == silver  # exact to the micro-dollar: money is DECIMAL end to end
     assert unmapped > 0
 
 
@@ -63,8 +63,8 @@ def test_weekends_get_a_rate(loaded):
 def test_a_failing_model_leaves_yesterdays_table(loaded):
     before = loaded.query("SELECT * FROM gold_pacing ORDER BY plan_line_id")
 
-    def broken(model, as_of):
-        return "SELECT * FROM no_such_table" if model.name == "gold_pacing" else render(model, as_of)
+    def broken(model, as_of, *since):
+        return "SELECT * FROM no_such_table" if model.name == "gold_pacing" else render(model, as_of, *since)
 
     summary = build(loaded, TODAY, sql=broken)
     assert list(summary.failed) == ["gold_pacing"]
@@ -119,3 +119,33 @@ def test_pacing_against_a_linear_flight(wh):
 
 def test_the_morning_build_carries_its_load_time(loaded):
     assert loaded.last_loaded("bronze_google_ads_campaign_daily") == datetime(2026, 10, 20, 7, 0)
+
+
+def test_an_incremental_build_equals_a_full_rebuild(loaded, world):
+    from adtech.pipeline import run_day
+
+    run_day(loaded, world, TODAY + timedelta(days=1), build_models=False)
+    summary = build(loaded, TODAY + timedelta(days=1), built_at=datetime(2026, 10, 21, 8, 25))
+    assert summary.since["silver_media_daily"] == TODAY + timedelta(days=1) - timedelta(days=7)
+    incremental = {
+        t: loaded.query(f"SELECT * FROM {t} ORDER BY ALL") for t in ("silver_media_daily", "silver_conversions_daily")
+    }
+    build(loaded, TODAY + timedelta(days=1), built_at=datetime(2026, 10, 21, 9), full_refresh=True)
+    for table, rows in incremental.items():
+        assert loaded.query(f"SELECT * FROM {table} ORDER BY ALL") == rows, table
+
+
+def test_duplicate_keys_in_bronze_fail_the_unique_check(loaded):
+    before = loaded.row_count("silver_media_daily")
+    loaded.execute(
+        "INSERT INTO bronze_meta_campaign_daily SELECT * FROM bronze_meta_campaign_daily WHERE date = ?",
+        [TODAY - timedelta(days=1)],
+    )
+    summary = build(loaded, TODAY, built_at=datetime(2026, 10, 20, 12))
+    assert "unique" in str(summary.failed["silver_media_daily"])
+    assert loaded.row_count("silver_media_daily") == before
+
+
+def test_every_build_is_recorded_in_the_build_log(loaded):
+    rows = loaded.query("SELECT model, status FROM ops_build_log ORDER BY model")
+    assert {r["model"] for r in rows} == {m.name for m in MODELS} and {r["status"] for r in rows} == {"built"}

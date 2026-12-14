@@ -2,6 +2,8 @@
 -- media-plan line the campaign belongs to. The link to the plan exists only in
 -- the campaign name (<ADV>_<YYYY>Q<N>_<Objective>_PL####), so a campaign named
 -- off-convention gets no plan line here and shows up in gold_unmapped_spend.
+-- Money stays DECIMAL(18,6) (BigQuery: NUMERIC) through silver and gold and is
+-- rounded only where people read it, so totals add up to the cent across models.
 WITH platform_rows AS (
     SELECT date, 'google_ads' AS platform, account_id, campaign_id, campaign_name,
            currency, impressions, clicks, cost, CAST(conversions AS BIGINT) AS platform_conversions
@@ -20,6 +22,7 @@ WITH platform_rows AS (
            currency, impressions, clicks, revenue, NULL
     FROM bronze_dv360_io_daily
 )
+-- {since} is the first date an incremental build recomputes; a full build passes 1970-01-01.
 SELECT
     p.date,
     p.platform,
@@ -34,10 +37,11 @@ SELECT
     p.clicks,
     p.currency,
     p.cost AS cost_local,
-    ROUND(p.cost / fx.units_per_usd, 2) AS cost_usd,
+    CAST(p.cost / fx.units_per_usd AS DECIMAL(18, 6)) AS cost_usd,
     p.platform_conversions
 FROM platform_rows AS p
 LEFT JOIN config_platform_accounts AS a
     ON a.platform = p.platform AND a.account_id = p.account_id
 LEFT JOIN silver_fx_rates AS fx
     ON fx.date = p.date AND fx.currency = p.currency
+WHERE p.date >= {since}

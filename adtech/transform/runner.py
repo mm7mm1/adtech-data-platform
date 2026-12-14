@@ -1,9 +1,21 @@
 """Builds silver and gold from plain SQL files, one file per table.
 
-Each model is built into `_stg_<table>`, checked, and only then put in place of
-the table in one step. A model that fails, comes out empty or breaks a check
-leaves yesterday's table where it was, and the run goes on: the dashboards
-keep showing a day-old number rather than a hole.
+Each model is built into `_stg_<table>`, checked, and only then published. A
+model that fails, comes out empty or breaks a check leaves yesterday's table
+where it was, and the run goes on: the dashboards keep showing a day-old
+number rather than a hole.
+
+Two ways to publish:
+
+- full: the staging table replaces the target. Gold and the small silver
+  tables; cheap, and nothing can drift.
+- incremental: only dates from `since` on are recomputed and merged into the
+  target (MERGE with a windowed WHEN NOT MATCHED BY SOURCE ... DELETE, the same
+  statement BigQuery runs: sql/bigquery/silver_media_daily_merge.sql). `since`
+  covers the model's lookback and every bronze window a collector rewrote since
+  the model was last built, read from the run log, so a backfill of an old
+  month is picked up without scanning bronze by `_loaded_at`. Without a run
+  log, or with `full_refresh`, the model is rebuilt whole.
 
 A bronze source without a load today does not stop the run either. The model
 is built on what the source has, and the source is named in the summary as a
@@ -13,16 +25,28 @@ WARNING; freshness monitoring raises the alert once it falls behind for real.
 from __future__ import annotations
 
 import logging
+import secrets
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
+from adtech.logging_setup import bound
+from adtech.monitoring.runlog import BUILD_LOG, RUN_LOG, record_build
 from adtech.warehouse import Warehouse
 
 log = logging.getLogger(__name__)
 
 SQL_DIR = Path(__file__).parent / "sql"
+FULL_HISTORY = date(1970, 1, 1)
+
+
+@dataclass(frozen=True)
+class Incremental:
+    # Days always recomputed: the longest restatement window among the model's sources.
+    lookback_days: int
+    # The collectors whose rewritten windows widen the recomputed range.
+    collectors: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -32,6 +56,9 @@ class Model:
     # (what must hold, an SQL condition matching the rows that break it)
     checks: tuple[tuple[str, str], ...] = ()
     allow_empty: bool = False
+    # Columns that identify a row; checked unique before publishing, and the MERGE key.
+    unique_key: tuple[str, ...] = ()
+    incremental: Incremental | None = None
 
     @property
     def layer(self) -> str:
@@ -46,22 +73,42 @@ MEDIA_SOURCES = (
 )
 
 MODELS: tuple[Model, ...] = (
-    Model("silver_fx_rates", ("bronze_fx_rates_daily",), checks=(("every day has a rate", "units_per_usd IS NULL"),)),
-    Model("silver_media_plan", ("bronze_sheets_media_plan",)),
+    Model(
+        "silver_fx_rates",
+        ("bronze_fx_rates_daily",),
+        checks=(("every day has a rate", "units_per_usd IS NULL"),),
+        unique_key=("date", "currency"),
+    ),
+    Model("silver_media_plan", ("bronze_sheets_media_plan",), unique_key=("plan_line_id",)),
     Model(
         "silver_media_daily",
         (*MEDIA_SOURCES, "config_platform_accounts", "silver_fx_rates"),
         checks=(
             ("spend converts to USD", "cost_usd IS NULL"),
             ("every account is in the registry", "advertiser_id IS NULL"),
+            ("no negative delivery", "impressions < 0 OR clicks < 0 OR cost_usd < 0"),
         ),
+        unique_key=("date", "platform", "account_id", "campaign_id"),
+        # FX is rewritten 7 days back, so a corrected fixing reaches a week of spend.
+        incremental=Incremental(7, ("google_ads", "meta", "tiktok", "dv360", "fx_rates")),
     ),
-    Model("silver_conversions_daily", ("bronze_cm360_conversions_daily", "config_platform_accounts")),
-    Model("gold_plan_line_daily", ("silver_media_daily", "silver_conversions_daily", "silver_media_plan")),
+    Model(
+        "silver_conversions_daily",
+        ("bronze_cm360_conversions_daily", "config_platform_accounts"),
+        checks=(("every advertiser is in the registry", "advertiser_id IS NULL"),),
+        unique_key=("date", "account_id", "campaign"),
+        incremental=Incremental(7, ("cm360",)),
+    ),
+    Model(
+        "gold_plan_line_daily",
+        ("silver_media_daily", "silver_conversions_daily", "silver_media_plan"),
+        unique_key=("plan_line_id", "date"),
+    ),
     Model(
         "gold_pacing",
         ("gold_plan_line_daily", "silver_media_plan"),
         checks=(("pacing status is known", "status IS NULL"),),
+        unique_key=("plan_line_id",),
     ),
     Model("gold_unmapped_spend", ("silver_media_daily", "silver_media_plan"), allow_empty=True),
 )
@@ -76,6 +123,9 @@ class BuildSummary:
     built: list[str] = field(default_factory=list)
     failed: dict[str, BaseException] = field(default_factory=dict)
     stale_sources: dict[str, datetime | None] = field(default_factory=dict)
+    # model -> first date recomputed, for incremental builds
+    since: dict[str, date] = field(default_factory=dict)
+    run_id: str = ""
 
     @property
     def ok(self) -> bool:
@@ -83,6 +133,8 @@ class BuildSummary:
 
     def line(self) -> str:
         text = f"built {len(self.built)} tables"
+        if self.since:
+            text += " (" + ", ".join(f"{m} from {d}" for m, d in sorted(self.since.items())) + ")"
         if self.stale_sources:
             stale = ", ".join(
                 f"{t} - last load {ts:%Y-%m-%d}" if ts else f"{t} - never loaded"
@@ -94,8 +146,13 @@ class BuildSummary:
         return text
 
 
-def render(model: Model, as_of: date) -> str:
-    return (SQL_DIR / f"{model.name}.sql").read_text().replace("{as_of}", f"DATE '{as_of.isoformat()}'")
+def render(model: Model, as_of: date, since: date = FULL_HISTORY) -> str:
+    return (
+        (SQL_DIR / f"{model.name}.sql")
+        .read_text()
+        .replace("{as_of}", f"DATE '{as_of.isoformat()}'")
+        .replace("{since}", f"DATE '{since.isoformat()}'")
+    )
 
 
 def validate_registry(models: Sequence[Model] = MODELS) -> None:
@@ -106,6 +163,8 @@ def validate_registry(models: Sequence[Model] = MODELS) -> None:
         missing = [s for s in upstream if s not in seen]
         if missing:
             raise ValueError(f"{model.name} reads {missing} before they are built")
+        if model.incremental and not model.unique_key:
+            raise ValueError(f"{model.name} is incremental without a unique key to merge on")
         seen.add(model.name)
 
 
@@ -125,42 +184,113 @@ def with_upstream(names: Iterable[str], models: Sequence[Model] = MODELS) -> lis
     return [m for m in models if m.name in wanted]
 
 
+def incremental_since(wh: Warehouse, model: Model, as_of: date) -> date | None:
+    """First date to recompute, or None when the model has to be rebuilt whole."""
+    spec = model.incremental
+    if spec is None or not wh.table_exists(model.name) or not wh.table_exists(RUN_LOG):
+        return None
+    if not wh.table_exists(BUILD_LOG):
+        return None
+    last_built = wh.scalar(
+        f"SELECT MAX(_loaded_at) FROM {BUILD_LOG} WHERE model = ? AND status = 'built'", [model.name]
+    )
+    if last_built is None:
+        return None
+    placeholders = ", ".join(["?"] * len(spec.collectors))
+    earliest = wh.scalar(
+        f"SELECT MIN(window_start) FROM {RUN_LOG} WHERE account_id IS NULL AND status IN ('succeeded', 'partial') "
+        f"AND collector IN ({placeholders}) AND _loaded_at >= ?",
+        [*spec.collectors, last_built],
+    )
+    since = as_of - timedelta(days=spec.lookback_days)
+    return min(since, earliest) if earliest else since
+
+
+def merge_sql(model: Model, target: str, staging: str, columns: Sequence[str], since: date) -> str:
+    """Upsert the recomputed slice and delete the target rows of that slice the rebuild no longer has."""
+    window = f"t.date >= DATE '{since.isoformat()}'"
+    on = " AND ".join([window, *(f"t.{k} = s.{k}" for k in model.unique_key)])
+    updates = ", ".join(f"{c} = s.{c}" for c in columns if c not in model.unique_key)
+    names = ", ".join(columns)
+    values = ", ".join(f"s.{c}" for c in columns)
+    return (
+        f"MERGE INTO {target} AS t USING {staging} AS s ON {on}\n"
+        f"WHEN MATCHED THEN UPDATE SET {updates}\n"
+        f"WHEN NOT MATCHED THEN INSERT ({names}) VALUES ({values})\n"
+        f"WHEN NOT MATCHED BY SOURCE AND {window} THEN DELETE"
+    )
+
+
+def check(wh: Warehouse, model: Model, staging: str) -> None:
+    if not model.allow_empty and wh.row_count(staging) == 0:
+        raise ModelFailed("built empty")
+    if model.unique_key:
+        key = ", ".join(model.unique_key)
+        dupes = wh.scalar(f"SELECT COUNT(*) FROM (SELECT {key} FROM {staging} GROUP BY ALL HAVING COUNT(*) > 1)")
+        if dupes:
+            raise ModelFailed(f"check 'unique ({key})' fails on {dupes} keys")
+    for what, condition in model.checks:
+        bad = wh.scalar(f"SELECT COUNT(*) FROM {staging} WHERE {condition}")
+        if bad:
+            raise ModelFailed(f"check '{what}' fails on {bad} rows")
+
+
 def build(
     wh: Warehouse,
     as_of: date,
     *,
     only: Iterable[str] | None = None,
     models: Sequence[Model] = MODELS,
-    sql: Callable[[Model, date], str] = render,
+    sql: Callable[..., str] = render,
+    full_refresh: bool = False,
+    built_at: datetime | None = None,
+    run_id: str | None = None,
 ) -> BuildSummary:
     validate_registry(models)
     selected = with_upstream(only, models) if only else list(models)
-    summary = BuildSummary()
+    built_at = built_at or datetime.combine(as_of, time(8, 25))
+    summary = BuildSummary(run_id=run_id or f"{built_at:%Y%m%dT%H%M}-build-{secrets.token_hex(3)}")
     for source in sorted({s for m in selected for s in m.sources if s.startswith("bronze_")}):
         last = wh.last_loaded(source)
         if last is None or last.date() < as_of:
             summary.stale_sources[source] = last
 
-    for model in selected:
-        staging = f"_stg_{model.name}"
-        try:
-            wh.execute(f"CREATE OR REPLACE TABLE {staging} AS\n{sql(model, as_of)}")
-            if not model.allow_empty and wh.row_count(staging) == 0:
-                raise ModelFailed("built empty")
-            for what, condition in model.checks:
-                bad = wh.scalar(f"SELECT COUNT(*) FROM {staging} WHERE {condition}")
-                if bad:
-                    raise ModelFailed(f"check '{what}' fails on {bad} rows")
-            wh.swap(model.name, staging)
-            summary.built.append(model.name)
-        except Exception as exc:
-            wh.execute(f"DROP TABLE IF EXISTS {staging}")
-            summary.failed[model.name] = exc
+    log_rows = []
+    with bound(run_id=summary.run_id):
+        for model in selected:
+            staging = f"_stg_{model.name}"
+            since = None if full_refresh else incremental_since(wh, model, as_of)
+            try:
+                wh.execute(f"CREATE OR REPLACE TABLE {staging} AS\n{sql(model, as_of, since or FULL_HISTORY)}")
+                check(wh, model, staging)
+                rows = wh.row_count(staging)
+                if since is None:
+                    wh.swap(model.name, staging)
+                else:
+                    columns = list(wh.columns(staging))
+                    if list(wh.columns(model.name)) != columns:
+                        raise ModelFailed("the model's columns changed; rebuild it with full_refresh")
+                    with wh.transaction():
+                        wh.execute(merge_sql(model, model.name, staging, columns, since))
+                        wh.execute(f"DROP TABLE {staging}")
+                    summary.since[model.name] = since
+                summary.built.append(model.name)
+                log_rows.append(_log_row(summary.run_id, as_of, model.name, "built", rows, None))
+            except Exception as exc:
+                wh.execute(f"DROP TABLE IF EXISTS {staging}")
+                summary.failed[model.name] = exc
+                log.error("%s failed: %s", model.name, exc, extra={"event": "model_failed", "model": model.name})
+                log_rows.append(_log_row(summary.run_id, as_of, model.name, "failed", 0, str(exc)[:500]))
 
-    if summary.failed:
-        log.error(summary.line())
-    elif summary.stale_sources:
-        log.warning(summary.line())
-    else:
-        log.info(summary.line())
+        record_build(wh, log_rows, loaded_at=built_at)
+        if summary.failed:
+            log.error(summary.line())
+        elif summary.stale_sources:
+            log.warning(summary.line())
+        else:
+            log.info(summary.line())
     return summary
+
+
+def _log_row(run_id: str, as_of: date, model: str, status: str, rows: int, reason: str | None) -> dict:
+    return {"run_id": run_id, "as_of": as_of, "model": model, "status": status, "rows": rows, "reason": reason}

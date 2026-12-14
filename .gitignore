@@ -6,3 +6,13 @@ build/
 *.duckdb
 *.duckdb.wal
 .DS_Store
+.mypy_cache/
+.ruff_cache/
+# Terraform: local state, plans and filled-in variables never go to git.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+!*.tfvars.example
+crash.log

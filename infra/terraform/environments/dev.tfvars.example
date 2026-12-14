@@ -1,0 +1,7 @@
+# Copy to dev.tfvars (ignored by git) and fill in. Use a sandbox project.
+project_id      = "my-sandbox-project"
+environment     = "dev"
+region          = "us-central1"
+collector_image = "us-central1-docker.pkg.dev/my-sandbox-project/adtech/adtech:0.1.0"
+alert_email     = ""
+billing_account = ""

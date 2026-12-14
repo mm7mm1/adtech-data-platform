@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "adtech-data-platform"
-version = "0.1.0"
+version = "1.0.0"
 description = "Bronze/silver/gold reporting pipeline for paid-media platforms, runnable locally on a synthetic ad-tech world."
 readme = "README.md"
 requires-python = ">=3.11"

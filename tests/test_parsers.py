@@ -92,7 +92,7 @@ DV360_REPORT = """Date,Advertiser ID,Insertion Order,Insertion Order ID,Advertis
 
 Report Time:,2026/11/03 07:01 GMT
 Date Range:,2026/11/01 to 2026/11/02
-"""
+"""  # noqa: E501 - the header row stays one CSV line, as DV360 sends it
 
 
 def test_dv360_report_skips_totals_and_footer():

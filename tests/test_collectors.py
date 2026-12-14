@@ -86,7 +86,10 @@ def test_a_transient_error_is_retried_within_the_run(wh, world, registry):
 def test_a_failed_account_is_skipped_and_keeps_its_rows(wh, world, registry, caplog):
     run(wh, world, DAY1, MetaCollector)
     account = world.advertisers[0].accounts["meta"]
-    query = "SELECT date, campaign_id, impressions, _loaded_at FROM bronze_meta_campaign_daily WHERE account_id = ? ORDER BY 1, 2"
+    query = (
+        "SELECT date, campaign_id, impressions, _loaded_at FROM bronze_meta_campaign_daily "
+        "WHERE account_id = ? ORDER BY 1, 2"
+    )
     before = wh.query(query, [account])
     faults = FaultInjector({("meta", account): Always(PlatformError("meta", 190, "access token expired"))})
     with caplog.at_level(logging.ERROR):

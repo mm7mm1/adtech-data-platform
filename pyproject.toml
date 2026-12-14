@@ -27,6 +27,9 @@ adtech = ["transform/sql/*.sql", "migration/pairs.toml"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "bigquery_live: runs against real BigQuery and bills the project; skipped unless ADTECH_BQ_LIVE=1 (tests/integration)",
+]
 
 [tool.ruff]
 line-length = 120

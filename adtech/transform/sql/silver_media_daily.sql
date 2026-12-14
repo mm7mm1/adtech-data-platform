@@ -5,6 +5,8 @@
 -- Money is stored as DECIMAL(18,6) (BigQuery: NUMERIC) through silver and gold and
 -- rounded only where people read it, so totals add up across models. DuckDB divides
 -- DECIMAL by DECIMAL in DOUBLE before the cast back; BigQuery keeps NUMERIC throughout.
+-- The ROUND to 6 places is explicit because the BigQuery translation casts to plain NUMERIC
+-- (9 places): without it the two engines would store different USD amounts.
 -- {since} is the first date an incremental build recomputes; a full build passes 1970-01-01. It
 -- filters each bronze read, so BigQuery prunes the partitions of every source table.
 WITH platform_rows AS (
@@ -43,7 +45,7 @@ SELECT
     p.clicks,
     p.currency,
     p.cost AS cost_local,
-    CAST(p.cost / fx.units_per_usd AS DECIMAL(18, 6)) AS cost_usd,
+    CAST(ROUND(p.cost / fx.units_per_usd, 6) AS DECIMAL(18, 6)) AS cost_usd,
     p.platform_conversions
 FROM platform_rows AS p
 LEFT JOIN config_platform_accounts AS a

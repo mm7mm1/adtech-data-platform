@@ -1,27 +1,35 @@
 """Command line: replay a month of the pipeline, or run one step of it.
 
 adtech demo                       # three months of scheduled runs, an incident on the last morning
+adtech scenarios                  # ten failure scenarios, each checked
+adtech migration-demo             # legacy vs new warehouse reconciliation and cut-over readiness
 adtech collect --mode retry       # one step against an existing warehouse
+adtech backfill --collector meta --start 2026-11-01 --end 2026-11-20
 adtech build --tables gold_pacing
-adtech freshness
+adtech health                     # the watchdog: freshness, stale accounts, missed runs, volume, failed builds
+adtech status                     # today's run log: every collector and account, with failure classes
 adtech report
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
 from collections import Counter
 from datetime import date
+from pathlib import Path
 from typing import Any
 
-from adtech.collectors import build_collectors
+from adtech.collectors import AccountCollector, build_collectors
 from adtech.context import NORMAL, RETRY, RunContext
 from adtech.logging_setup import setup_logging
 from adtech.monitoring.freshness import lagging_tables
-from adtech.pipeline import collect, ensure_registry, no_sleep, simulate
+from adtech.monitoring.health import ERROR, LogSink, health_check
+from adtech.monitoring.runlog import RUN_LOG
+from adtech.pipeline import backfill, collect, ensure_registry, no_sleep, simulate
 from adtech.sources.fake_apis import Platforms
 from adtech.sources.synthetic import World
 from adtech.transform.runner import build
@@ -144,7 +152,7 @@ def cmd_demo(args) -> int:
 def cmd_collect(args) -> int:
     wh = Warehouse(args.db)
     world = World(seed=args.seed, n_advertisers=args.advertisers)
-    ctx = RunContext(args.today, args.mode)
+    ctx = RunContext(args.today, args.mode, accept_empty=frozenset(args.accept_empty or ()))
     ensure_registry(wh, world, ctx)
     collectors = build_collectors(wh, Platforms.fake(world, args.today), sleep=no_sleep)
     if args.only:
@@ -152,8 +160,162 @@ def cmd_collect(args) -> int:
     return 0 if not collect(collectors, ctx).failed else 1
 
 
+def cmd_backfill(args) -> int:
+    wh = Warehouse(args.db)
+    world = World(seed=args.seed, n_advertisers=args.advertisers)
+    ensure_registry(wh, world, RunContext(args.today))
+    collectors = {
+        c.name: c
+        for c in build_collectors(wh, Platforms.fake(world, args.today), sleep=no_sleep)
+        if isinstance(c, AccountCollector)
+    }
+    if args.collector not in collectors:
+        print(f"--collector must be one of {sorted(collectors)}", file=sys.stderr)
+        return 2
+    result = backfill(
+        wh,
+        collectors[args.collector],
+        args.start,
+        args.end,
+        today=args.today,
+        chunk_days=args.chunk_days,
+        accounts=args.accounts,
+        accept_empty=args.accept_empty or (),
+    )
+    skipped = [s for s in result.summaries if s.skipped]
+    return 0 if not result.failed and not skipped else 1
+
+
 def cmd_build(args) -> int:
-    return 0 if build(Warehouse(args.db), args.today, only=args.tables).ok else 1
+    return 0 if build(Warehouse(args.db), args.today, only=args.tables, full_refresh=args.full_refresh).ok else 1
+
+
+def cmd_health(args) -> int:
+    alerts = health_check(Warehouse(args.db), args.today)
+    sink = LogSink()
+    for alert in alerts:
+        sink.emit(alert)
+    if not alerts:
+        logging.info("health: no alerts for %s", args.today)
+    return 1 if any(a.severity == ERROR for a in alerts) else 0
+
+
+def cmd_status(args) -> int:
+    wh = Warehouse(args.db)
+    if not wh.table_exists(RUN_LOG):
+        print("no run log in this warehouse", file=sys.stderr)
+        return 1
+    rows = wh.query(
+        f"SELECT strftime(_loaded_at, '%H:%M') AS at, mode, collector, COALESCE(account_id, '(run)') AS account, "
+        f"status, COALESCE(failure_class, '') AS failure_class, COALESCE(CAST(attempts AS VARCHAR), '') AS attempts, "
+        f"rows, duplicates_dropped AS dupes, COALESCE(drift, '') AS drift FROM {RUN_LOG} WHERE run_date = ? "
+        f"AND (account_id IS NULL OR status <> 'written' OR ?) ORDER BY _loaded_at, collector, account_id NULLS FIRST",
+        [args.today, args.all],
+    )
+    print(f"\nRun log of {args.today}" + ("" if args.all else " (runs, and accounts that were not plainly written)"))
+    print(
+        _table(
+            rows,
+            [
+                ("at", "at", ""),
+                ("mode", "mode", ""),
+                ("collector", "collector", ""),
+                ("account", "account", ""),
+                ("status", "status", ""),
+                ("failure_class", "class", ""),
+                ("attempts", "tries", ""),
+                ("rows", "rows", ",d"),
+                ("dupes", "dupes", "d"),
+                ("drift", "drift", ""),
+            ],
+        )
+        if rows
+        else "nothing ran"
+    )
+    return 0
+
+
+def cmd_scenarios(args) -> int:
+    from adtech.scenarios import SCENARIOS
+
+    level = logging.getLogger().level
+    logging.getLogger().setLevel(logging.CRITICAL)  # every scenario breaks something on purpose
+    results = []
+    try:
+        for scenario in SCENARIOS:
+            result = scenario()
+            results.append(result)
+            print(f"{result.number:>2}. {'PASS' if result.passed else 'FAIL'}  {result.title}")
+            print(f"    guarantee: {result.guarantee}")
+            for what, ok in result.checks:
+                print(f"    [{'x' if ok else ' '}] {what}")
+    finally:
+        logging.getLogger().setLevel(level)
+    passed = sum(r.passed for r in results)
+    print(f"\n{passed} of {len(results)} scenarios hold their guarantee")
+    return 0 if passed == len(results) else 1
+
+
+def cmd_migration_demo(args) -> int:
+    from adtech.migration.demo import run_demo
+
+    logging.getLogger().setLevel(logging.ERROR)  # the replay of history is not the point here
+    world = World(seed=args.seed, n_advertisers=args.advertisers)
+    demo = run_demo(Warehouse(), world, today=args.today, defects=not args.clean)
+    print(f"\nReconciliation, legacy vs new, {demo.start}..{demo.end}\n")
+    print(
+        _table(
+            [
+                {
+                    "pair": r.name,
+                    "critical": "yes" if r.critical else "no",
+                    "legacy": r.legacy_rows,
+                    "new": r.target_rows,
+                    "dates": r.dates_compared,
+                    "missing": r.missing_in_target,
+                    "extra": r.extra_in_target,
+                    "dupes": r.duplicate_keys_legacy + r.duplicate_keys_target,
+                    "differ": sum(r.mismatched.values()),
+                    "near": sum(r.within_tolerance.values()),
+                    "status": r.status,
+                }
+                for r in demo.reports
+            ],
+            [
+                ("pair", "pair", ""),
+                ("critical", "critical", ""),
+                ("legacy", "legacy rows", ",d"),
+                ("new", "new rows", ",d"),
+                ("dates", "dates", "d"),
+                ("missing", "missing", "d"),
+                ("extra", "extra", "d"),
+                ("dupes", "dup keys", "d"),
+                ("differ", "differ", "d"),
+                ("near", "within tol.", "d"),
+                ("status", "status", ""),
+            ],
+        )
+    )
+    if demo.defects:
+        print("\nInjected defects:")
+        for d in demo.defects:
+            print(f"  {d.pair}: {d.what} -> expect {d.expect}")
+    print(f"\nCut-over: {'READY' if demo.readiness.ready else 'NOT READY'}")
+    for blocker in demo.readiness.blockers:
+        print(f"  blocker: {blocker}")
+    for warning in demo.readiness.warnings:
+        print(f"  warning: {warning}")
+    if args.report:
+        payload = {
+            "range": [str(demo.start), str(demo.end)],
+            "ready": demo.readiness.ready,
+            "blockers": demo.readiness.blockers,
+            "warnings": demo.readiness.warnings,
+            "pairs": [r.to_dict() for r in demo.reports],
+        }
+        args.report.write_text(json.dumps(payload, indent=2, default=str))
+        print(f"\nReport written to {args.report}")
+    return 0 if demo.readiness.ready else 3
 
 
 def cmd_freshness(args) -> int:
@@ -184,13 +346,37 @@ def parser() -> argparse.ArgumentParser:
     demo.add_argument("--days", type=int, help="days to replay (default: since the synthetic world starts)")
     demo.add_argument("--no-incident", action="store_true", help="a clean last morning")
     demo.set_defaults(func=cmd_demo)
+    scen = sub.add_parser("scenarios", parents=[common], help="run the ten failure scenarios and check each guarantee")
+    scen.set_defaults(func=cmd_scenarios)
+    mig = sub.add_parser("migration-demo", parents=[common], help="reconcile a legacy warehouse against the new one")
+    mig.add_argument("--clean", action="store_true", help="no injected defects: the cut-over should be ready")
+    mig.add_argument("--report", type=Path, help="also write the reconciliation as JSON to this file")
+    mig.set_defaults(func=cmd_migration_demo, today=date(2026, 11, 15))
     c = sub.add_parser("collect", parents=[common], help="run the collectors once")
     c.add_argument("--mode", choices=[NORMAL, RETRY], default=NORMAL)
     c.add_argument("--only", nargs="+", metavar="COLLECTOR")
+    c.add_argument(
+        "--accept-empty", nargs="+", metavar="ACCOUNT", help="accounts whose empty answer is confirmed as real"
+    )
     c.set_defaults(func=cmd_collect)
+    bf = sub.add_parser("backfill", parents=[common], help="rewrite a date range of one collector, in chunks")
+    bf.add_argument("--collector", required=True)
+    bf.add_argument("--start", required=True, type=date.fromisoformat)
+    bf.add_argument("--end", required=True, type=date.fromisoformat)
+    bf.add_argument("--chunk-days", type=int, default=7)
+    bf.add_argument("--accounts", nargs="+", metavar="ACCOUNT", help="only these accounts")
+    bf.add_argument("--accept-empty", nargs="+", metavar="ACCOUNT")
+    bf.set_defaults(func=cmd_backfill)
     b = sub.add_parser("build", parents=[common], help="build silver and gold")
     b.add_argument("--tables", nargs="+", metavar="MODEL", help="these models and what they read from")
+    b.add_argument("--full-refresh", action="store_true", help="rebuild incremental models whole")
     b.set_defaults(func=cmd_build)
+    sub.add_parser("health", parents=[common], help="run the watchdog; exit 1 on any ERROR alert").set_defaults(
+        func=cmd_health
+    )
+    st = sub.add_parser("status", parents=[common], help="the run log of a day")
+    st.add_argument("--all", action="store_true", help="every account, not only the ones that need a look")
+    st.set_defaults(func=cmd_status)
     sub.add_parser("freshness", parents=[common], help="list bronze tables behind their lag").set_defaults(
         func=cmd_freshness
     )

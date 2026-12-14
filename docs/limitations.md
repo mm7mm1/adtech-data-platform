@@ -1,0 +1,56 @@
+# Known limitations
+
+What this repository does not do, or does not prove. Most of these are deliberate: the repository
+is a public, synthetic reconstruction and must not touch real APIs or create billable resources.
+
+## Not implemented
+
+- **No real API clients.** Collectors talk to `sources/fake_apis.py`, which reproduces response
+  shapes, paging, async report jobs, error codes and faults, but not OAuth, quotas, API versions or
+  the platforms' real latency.
+- **No BigQuery adapter.** The warehouse is DuckDB. `sql/bigquery/` holds the BigQuery form of each
+  operation; the tests parse it with sqlglot and check rules on it (constant partition filters,
+  transactions closed, no DDL inside them, `NUMERIC` money), but no statement has run on BigQuery.
+  Partition pruning, slot usage and bytes billed are therefore not measured.
+- **Raw responses are not archived.** Terraform defines the raw bucket and passes `RAW_BUCKET` to
+  the jobs; the collectors do not write to it.
+- **Alerts are not delivered.** `AlertSink` has a log sink and an in-memory sink; delivery to chat or
+  paging is the log-based alert policy in Terraform, which has not been applied.
+- **No orchestration beyond the schedule.** The build runs at fixed times after the collectors;
+  it does not wait for them. A late collector is picked up by the 11:25 build or the next day's.
+
+## Simulated, with known gaps
+
+- **The legacy warehouse is derived from the new one.** It tests the reconciliation engine against
+  known defects; it does not reproduce a real legacy schema or its quirks.
+- **One process writes.** DuckDB has no concurrent writers here; BigQuery's behaviour (a second
+  mutating transaction on the same table aborts) is documented and avoided by design (one Cloud Run
+  task per collector), not tested.
+- **Time is simulated.** Retries use an injected clock and sleep; the time budget and jitter are
+  tested as arithmetic, not against wall-clock behaviour of real APIs.
+
+## Behaviour to be aware of
+
+- **A missed day leaves one older number.** A date that leaves the rolling window during a gap keeps
+  the restatement it had (scenario 10). The next run does not fix it; a backfill does.
+- **Incremental builds trust the run log.** The rebuild window comes from `ops_run_log`; a lost
+  run-log row narrows it. A change to a model's SQL or columns needs `--full-refresh`.
+- **The run log is best-effort.** A failure to write it is logged and does not fail the run, so the
+  data is never held hostage to the log; the watchdog then may report a missed run that happened.
+- **Unmapped error codes are `unknown`** and not retried until someone maps them.
+- **The empty-answer hold needs a person.** A genuinely paused account alerts until it is accepted
+  and set inactive.
+
+## Not verified
+
+- **Terraform has not been applied.** `validate` checks it against the provider schema; it does not
+  prove the IAM is sufficient or that the jobs start. One apply in a sandbox project would.
+- **The Docker image has not been built** in CI or locally.
+- **Costs are list-price arithmetic** (December 2026), not bills. Cloud Monitoring alerting pricing
+  was not verified and is not in the estimate.
+- **Production figures** in the README describe the original system; nothing here measures them.
+
+## Scope
+
+- `privacy-toolkit/` is unrelated to the pipeline and kept in this repository only until its
+  extraction is approved (`privacy-toolkit/SEPARATION.md`).

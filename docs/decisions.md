@@ -95,3 +95,104 @@ suite runs in seconds.
 **Cost.** A change in a real API's shape is caught by the production run, not by the tests. The
 parsers fail on a missing column instead of loading wrong data, so the run that catches it does
 not write anything bad.
+
+## 9. Classify every failure, and retry only what a retry can fix
+
+**Context.** A single `transient` flag could not tell an expired token from a renamed field, so
+both produced the same alert and the same runbook guess.
+
+**Decision.** Every failure gets one class: `auth`, `rate_limit`, `transient`, `contract`,
+`suspicious_empty`, `config` or `unknown` (`errors.py`). Only rate limits and transient errors are
+retried: exponential backoff with jitter, a `Retry-After` floor and a 300 s budget per call. The
+class is in the log line, in `ops_run_log` and in the runbook index.
+
+**Cost.** Each platform's error codes have to be mapped by hand, and an unmapped code is
+`unknown` until someone maps it. A wait that would exceed the budget is not taken, so a long
+`Retry-After` defers the account to the retry run instead of holding the job.
+
+## 10. Response contracts, and refuse conflicting duplicates
+
+**Context.** A renamed field parsed with `.get(name, 0)` loads zeros that look like a quiet day.
+Two copies of a record with different numbers leave no way to know which one is right.
+
+**Decision.** Each API has a contract: required fields are read directly, so a missing one raises;
+strict objects (metrics) report unknown fields as drift; report headers must contain their
+required columns. Exact duplicates are dropped and counted; a key that arrives twice with different
+values fails that account as a contract error.
+
+**Cost.** A harmless rename upstream stops one source until the parser is updated. That is the
+intended trade: a stopped source alerts, a source loading zeros does not.
+
+## 11. Hold an empty answer over existing rows
+
+**Context.** A successful response with no rows, for days the table already holds, is either a
+paused account or a broken integration (a revoked permission that returns 200 and nothing). The
+window rewrite would delete the window's rows in both cases.
+
+**Decision.** The account is `held` with class `suspicious_empty` and keeps its rows. An operator
+who has confirmed the account really stopped reruns with `--accept-empty <account>`, which clears
+the window and records `accepted_empty`. Rows before the window are never touched.
+
+**Cost.** A genuinely paused account raises an alert until someone confirms it.
+
+## 12. Money is DECIMAL from the parser to gold
+
+**Context.** Float spend summed over months drifts in the last cents, and reconciliation against
+invoices or a legacy system then needs tolerances that hide real differences.
+
+**Decision.** Parsers produce `Decimal` (Google Ads micros are divided exactly); bronze and silver
+store `DECIMAL(18,6)`, FX rates `DECIMAL(18,8)`, the plan budget `DECIMAL(18,2)`. BigQuery's form is
+`NUMERIC`. A test checks that planned plus unmapped spend equals total spend exactly.
+
+**Cost.** Slightly larger storage and slower arithmetic than `FLOAT64`; neither matters at this
+volume.
+
+## 13. Incremental silver from the run log, not from a fixed lookback alone
+
+**Context.** A fixed lookback misses backfills: a corrected month lands in bronze and silver never
+looks that far back.
+
+**Decision.** An incremental model rebuilds from the earlier of its lookback and the earliest window
+any source collector wrote since its last successful build, read from `ops_run_log` and
+`ops_build_log`. It merges in one transaction with a windowed `NOT MATCHED BY SOURCE` delete.
+
+**Cost.** The run log becomes part of the build's correctness, not only its observability: a
+lost run-log row means a narrower rebuild. A full refresh is the recovery, and a test checks that
+both produce the same table.
+
+## 14. A run log in the warehouse
+
+**Context.** Logs answer "what happened in this run"; they are poor at "which accounts have been
+skipped three days in a row" or "did the 10:30 run happen at all".
+
+**Decision.** Every collector run appends one row for the run and one per account that was not
+plainly written, with class, attempts, rows, dropped duplicates and drift. Every model build
+appends to `ops_build_log`. The watchdog reads both: missed runs, stale accounts, failed builds,
+volume drops. Writing the run log never fails a run.
+
+**Cost.** One more table to retain (400 days in the Terraform reference) and a second source of
+truth next to Cloud Logging.
+
+## 15. Reference infrastructure, validated but not applied
+
+**Context.** The original system ran on GCP; this repository has no project and should not create
+billable resources on its own.
+
+**Decision.** `infra/terraform` describes the datasets, representative tables, bucket, service
+accounts with dataset- and job-level grants, Cloud Run jobs, Scheduler entries, secret containers
+and an alert policy. CI runs `fmt`, `init -backend=false` and `validate`. Secret values never pass
+through Terraform.
+
+**Cost.** Validation proves the configuration is well-formed against the provider schema, not that
+it deploys or that the IAM is sufficient. That needs one apply in a sandbox project.
+
+## 16. The privacy demos live apart from the pipeline
+
+**Context.** Mailbox and document redaction demos sat inside the `adtech` package, with their own
+heavy NLP dependencies, and had nothing to do with paid-media reporting.
+
+**Decision.** They moved to `privacy-toolkit/`, a separate installable project with its own tests
+and CI job, still in this repository. `privacy-toolkit/SEPARATION.md` has the command that would
+extract it, with history, into its own repository.
+
+**Cost.** Two projects share one repository until that extraction is approved.

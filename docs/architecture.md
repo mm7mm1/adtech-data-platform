@@ -1,84 +1,133 @@
 # Architecture
 
+## What is implemented, simulated, documented or missing
+
+| Component | Implemented here | Simulated | Documented only | Missing |
+|---|---|---|---|---|
+| Collectors (5 ad platforms, sheet, FX) | Run loop, retries, contracts, dedupe, empty-answer hold, per-account isolation, pagination guards | APIs: `sources/fake_apis.py` serves a deterministic world in the real response shapes, with scripted faults | | Real API clients, OAuth, quota handling against live APIs |
+| Bronze write contract | Windowed rewrite in one transaction, scoped by account; backfill in chunks | DuckDB stands in for BigQuery | BigQuery form in `sql/bigquery/bronze_replace_window.sql` | A BigQuery adapter |
+| Silver and gold | Incremental MERGE, full rebuild, unique keys, checks, atomic swap | DuckDB | `sql/bigquery/silver_media_daily_merge.sql`, `publish_gold_pacing.sql` | |
+| Observability | Run log, build log, JSON logs in Cloud Logging's shape, watchdog with five alert kinds | Alerts go to a log sink or memory | Log-based metric and alert policy in Terraform; monitoring SQL | Alert delivery (chat bot, paging) |
+| Migration | Reconciliation engine, cut-over criteria, JSON report | The legacy warehouse is built from the new one with seeded defects | Case study in `migration.md` | The original legacy schemas |
+| Infrastructure | | | Terraform for datasets, tables, bucket, IAM, Cloud Run jobs, Scheduler, secrets, monitoring | Never applied; no image is published |
+| CI/CD | Lint, types, tests, scenarios, migration demo, Terraform validate, secret scan, deploy plan | | | Deployment (nothing deploys from this repository) |
+
 ## Layers
 
 | Layer | What it holds | How it is written |
 |---|---|---|
 | `config_*` | Account registry: platform, account id, advertiser, report id, active flag | By analysts, `INSERT`/`UPDATE` |
-| `bronze_*` | What each source returned, in an explicit schema: ids as text, dates as `DATE`, `_loaded_at` on every row | Collectors; a rolling window is rewritten, everything older is kept |
-| `silver_*` | All platforms in one shape: spend in USD, advertiser from the registry, media-plan line from the campaign name | SQL models, a full rebuild into `_stg_<table>` and a swap |
-| `gold_*` | What dashboards read: delivery per plan line and day, pacing, unmapped spend | SQL models, the same way |
+| `bronze_*` | What each source returned, in an explicit schema: ids as text, dates as `DATE`, money as `DECIMAL`, `_loaded_at` on every row | Collectors: a rolling window is rewritten in one transaction, everything older is kept |
+| `silver_*` | All platforms in one shape: spend in USD, advertiser from the registry, plan line from the campaign name | SQL models: an incremental `MERGE` over a lookback, or a full rebuild into `_stg_<table>` and a swap |
+| `gold_*` | What dashboards read: delivery per plan line and day, pacing, unmapped spend | Full rebuild, staged and swapped |
+| `ops_*` | `ops_run_log`: one row per collector run and per account not plainly written; `ops_build_log`: one row per model build | Appended by the pipeline |
 
 ### Bronze tables
 
-| Table | Source | Window | Key |
+| Table | Source | Window | Natural key |
 |---|---|---|---|
-| `bronze_google_ads_campaign_daily` | Google Ads search, paged | 3 days | account |
-| `bronze_meta_campaign_daily` | Meta async insights job, cursor pages | 3 days | account |
-| `bronze_tiktok_campaign_daily` | TikTok integrated report, page numbers | 3 days | account |
-| `bronze_dv360_io_daily` | DV360 offline report: run, poll, download CSV | 3 days | advertiser |
-| `bronze_cm360_conversions_daily` | CM360 report file: run, poll, download CSV | 7 days | advertiser |
-| `bronze_sheets_media_plan` | Spreadsheet values | snapshot | - |
-| `bronze_fx_rates_daily` | Public FX API, one call per day | 7 days | - |
+| `bronze_google_ads_campaign_daily` | Google Ads search, paged | 3 days | date, account, campaign |
+| `bronze_meta_campaign_daily` | Meta async insights job, cursor pages | 3 days | date, account, campaign |
+| `bronze_tiktok_campaign_daily` | TikTok integrated report, page numbers | 3 days | date, account, campaign |
+| `bronze_dv360_io_daily` | DV360 offline report: run, poll, download CSV | 3 days | date, advertiser, insertion order |
+| `bronze_cm360_conversions_daily` | CM360 report file: run, poll, download CSV | 7 days | date, advertiser, campaign, activity |
+| `bronze_sheets_media_plan` | Spreadsheet values | snapshot | plan line |
+| `bronze_fx_rates_daily` | Public FX API, one call per day | 7 days | date, currency |
 
 ### Silver and gold models
 
-Run in registry order (`transform/runner.py`, `MODELS`). A model must come after every model it
-reads from; `validate_registry()` checks that before each run.
+Run in registry order (`transform/runner.py`, `MODELS`); `validate_registry()` checks that each
+model comes after everything it reads and that every incremental model has a unique key.
 
-| Model | Reads | Checks |
-|---|---|---|
-| `silver_fx_rates` | FX bronze | a rate on every calendar day, with weekends carried forward |
-| `silver_media_plan` | plan bronze | - |
-| `silver_media_daily` | 4 platform tables, registry, FX | spend converts to USD; every account is in the registry |
-| `silver_conversions_daily` | CM360 bronze, registry | - |
-| `gold_plan_line_daily` | silver media, conversions, plan | - |
-| `gold_pacing` | gold daily, plan | every line has a status |
-| `gold_unmapped_spend` | silver media, plan | may be empty |
+| Model | Unique key | Build | Checks besides the unique key |
+|---|---|---|---|
+| `silver_fx_rates` | date, currency | full | a rate on every calendar day, weekends carried forward |
+| `silver_media_plan` | plan line | full | |
+| `silver_media_daily` | date, platform, account, campaign | incremental, 7-day lookback | spend converts to USD; every account is in the registry; no negative delivery |
+| `silver_conversions_daily` | date, account, campaign | incremental, 7-day lookback | every advertiser is in the registry |
+| `gold_plan_line_daily` | plan line, date | full | |
+| `gold_pacing` | plan line | full | pacing status is known |
+| `gold_unmapped_spend` | | full, may be empty | |
+
+### Incremental builds
+
+An incremental model rebuilds only from `since`: the earlier of `as_of - lookback` and the
+earliest `window_start` that any run of its source collectors wrote since the model's last
+successful build (read from `ops_run_log` and `ops_build_log`). A backfill of last month therefore
+pulls silver back to last month without anyone passing a date. The result is staged, checked and
+merged in one transaction; `WHEN NOT MATCHED BY SOURCE` deletes only rows on or after `since`. With
+no build log or no target table the model is built in full; `adtech build --full-refresh` forces
+that. A test checks that an incremental build equals a full rebuild.
 
 ## A day of runs
 
 | Time | Run | Writes |
 |---|---|---|
-| 07:00 | every collector, normal mode | each one its own window |
-| 08:25 | silver and gold | full rebuild |
+| 07:00 | every collector, normal mode | each its own window |
+| 08:25 | silver and gold | incremental silver, full gold |
 | 10:30 | account collectors, retry mode | only the accounts not rewritten at 07:00 |
-| 11:25 | silver and gold, again | full rebuild, if the retry wrote anything |
+| 11:25 | silver and gold, again | from the earliest window the retry wrote |
+| 12:00 | watchdog | alerts only |
+| on demand | backfill | a date range of one collector, in 7-day chunks, each its own transaction |
 
-`pipeline.run_day()` is that day as one function. `pipeline.simulate()` replays it over a range
-of days against the synthetic world.
+`pipeline.run_day()` is that day as one function; `pipeline.simulate()` replays it over a range of
+days against the synthetic world.
 
 ## Failure semantics
 
-| Situation | Behaviour |
-|---|---|
-| A call fails with 429, 5xx, a timeout or a failed async job | Retried after 5 s and 30 s |
-| A call fails with 403, 400 or another permanent error | No retry; the account is skipped |
-| Some accounts fail after their retries | The rest are written. Each skipped account keeps its rows. One ERROR line lists `account: code` for every skipped account |
-| Every account fails | `RuntimeError` naming each one; the table is untouched |
-| No accounts in the registry | `RuntimeError`; the table is untouched |
-| A normal run finds no rows for any account | `RuntimeError`; the table is untouched |
-| The media plan has a bad row | `PlanError` listing every bad row by sheet row number; the plan is untouched |
-| A rewrite fails midway | The transaction rolls back, so the delete is undone too |
-| A row falls outside the window being rewritten | Refused before writing: the row would survive the next delete and double up |
-| A silver/gold model fails, comes out empty or breaks a check | The previous table stays; the other models still build; the summary is an ERROR |
-| A bronze source has no load today | The model is built on what is there; the summary lists the source as a WARNING |
-| A table's newest date falls behind its allowed lag | The freshness watchdog reports it |
+| Situation | Class | Behaviour |
+|---|---|---|
+| 429 or a platform's rate-limit code | `rate_limit` | Retried: waits of about 5 s then 20 s, each scaled by a random factor in [0.5, 1], never shorter than `Retry-After`, at most 3 attempts and 300 s of waiting per call |
+| 5xx, timeout, failed async job | `transient` | Retried the same way |
+| 401/403 or an auth error code | `auth` | Not retried; the account is skipped |
+| 400 or another permanent error | `config` / `unknown` | Not retried; the account is skipped |
+| A required field or report column is missing, or an unknown field appears in a strict object | `contract` | The account is skipped; an added optional field is loaded and logged as drift |
+| The same key twice with identical values | | One copy is kept; `duplicates_dropped` in the run log |
+| The same key twice with different values | `contract` | The account is skipped |
+| A row outside the window being rewritten | `contract` | Refused: it would survive the next delete and double up |
+| An empty answer for dates the table holds rows for | `suspicious_empty` | Held: the rows stay until a run with `--accept-empty <account>` confirms the emptiness |
+| Some accounts fail | | The rest are written. Each skipped account keeps its rows; one ERROR line lists them; each gets a run-log row with its class |
+| Every account fails, no accounts are configured, or a normal run finds no rows | | `CollectorFailed` (a `RuntimeError`); the table is untouched; the run log says `failed` |
+| The media plan has a bad row | | `PlanError` listing every bad row by sheet row number; the plan is untouched |
+| A write fails midway, or the process dies | | The transaction rolls back; a rerun ends where one clean run ends |
+| A model fails, comes out empty, duplicates a key or breaks a check | | The previous table stays published; independent models still build; `ops_build_log` says `failed` |
+| A source has no load today | | Models build on what is there; the watchdog reports the lag |
+
+## Local simulation vs BigQuery
+
+| | Here (DuckDB) | BigQuery |
+|---|---|---|
+| Window rewrite | `DELETE` + `INSERT` in one transaction | The same in a multi-statement transaction; the `DELETE` filters `date` with constants so it prunes partitions |
+| Concurrent writers | One process | Two mutating transactions on one table: one aborts. One Cloud Run task per collector avoids it |
+| Incremental MERGE | `MERGE ... WHEN NOT MATCHED BY SOURCE AND t.date >= since THEN DELETE` | Same syntax; without the constant date filter the `BY SOURCE` branch scans the whole target |
+| Publication | `CREATE OR REPLACE` inside a transaction | DDL is not allowed in a transaction on permanent tables; publish with a `WRITE_TRUNCATE` copy job, which is atomic |
+| Money | `DECIMAL(18,6)` | `NUMERIC` (precision 38, scale 9) |
+| Checks | Queries that must return zero rows | `ASSERT` inside the transaction: a failure rolls everything back |
+| Cost guard | none | `maximum_bytes_billed` per query and a required partition filter on large tables |
+
+[`sql/bigquery/README.md`](../sql/bigquery/README.md) has the statements and the rules the tests
+check on them.
 
 ## The synthetic world
 
-`sources/synthetic.py` derives everything from a stable hash of `(seed, entity, date)`, so the
-same world can be observed on any day and gives the same answer every time. It reproduces the
-traits the pipeline exists for:
+`sources/synthetic.py` derives everything from a stable hash of `(seed, entity, date)`, so the same
+world can be observed on any day and gives the same answer every time. It reproduces the traits the
+pipeline exists for:
 
-- Delivery for a day is reported at 82% the next morning, 97% the day after and in full from
-  day 3. Conversions take a week to mature.
-- Campaigns link to plan lines only through their names, e.g. `NWR_2026Q4_Reach_PL0005`. Some
-  test campaigns have no plan id, some names carry a plan id that does not exist, and about a
-  quarter of flighted campaigns run a few days past their end date.
+- Delivery for a day is reported at 82% the next morning, 97% the day after and in full from day 3.
+  Conversions take a week to mature.
+- Campaigns link to plan lines only through their names, e.g. `NWR_2026Q4_Reach_PL0005`. Some test
+  campaigns have no plan id, some names carry a plan id that does not exist, and about a quarter of
+  flighted campaigns run a few days past their end date.
 - Each advertiser's accounts report in its own currency (USD, EUR, PLN). The FX fixing skips
   weekends.
 
-`sources/fake_apis.py` serves that world in the response shapes of the real APIs, and it can
-script faults: `FaultInjector({("meta", account): [error, error, error]})` makes the next three
-calls for that account fail, and `Always(error)` makes every call fail.
+`sources/fake_apis.py` serves that world in the response shapes of the real APIs and scripts faults:
+`FaultInjector({("meta", account): [error, error, error]})` fails the next three calls for that
+account, and its mutations duplicate, rename, add, empty or restate records in a response.
+
+## Production scale, for context
+
+The original system had about 43k lines of Python, 9k lines of SQL and 80+ test modules, built
+over five months (680+ commits, 155 merged pull requests). These figures describe that codebase,
+not this one.

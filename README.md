@@ -1,159 +1,125 @@
 # adtech-data-platform
 
-A bronze / silver / gold reporting pipeline for paid media. It has collectors for Google Ads, Meta,
-TikTok, DV360 and CM360, reads the media plan from a spreadsheet and daily FX rates from a public
-API, builds SQL models for pacing and data quality, and runs a freshness watchdog. It runs
-locally in seconds on a synthetic ad-tech world and needs no credentials.
+A bronze / silver / gold reporting pipeline for paid media: collectors for Google Ads, Meta,
+TikTok, DV360 and CM360, a media plan read from a spreadsheet, daily FX rates, SQL models for
+pacing and data quality, a run log and a watchdog. Everything runs locally in seconds on a
+synthetic ad-tech world, with no credentials and no network.
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -e '.[dev]'
-adtech demo      # replays three months of scheduled runs (~3 s)
-pytest           # hermetic: no network, no credentials
-ruff check . && ruff format --check .   # lint and format, also in CI
-mypy             # type check, also in CI
+adtech demo             # replays 74 days of scheduled runs, one failing account included
+adtech scenarios        # ten failure scenarios, each checked against its guarantee
+adtech migration-demo   # reconciles a simulated legacy warehouse; exits 3: cut-over not ready
+pytest                  # hermetic: in-memory DuckDB, no network, no credentials
+ruff check . && ruff format --check . && mypy
 ```
 
-## Case study: the production system behind it
+## The production system behind it
 
-I designed and built the reporting data platform of a media agency. I also migrated it off a
-legacy GCP project while the client dashboards kept running. That code belongs to the agency, so
-this repository is a from-scratch reimplementation of the architecture: it contains no production
-code, data or identifiers. Every advertiser, account and number here is synthetic.
+I designed and built the reporting data platform of a media agency and migrated it off a legacy
+GCP project while the client dashboards kept running. That code belongs to the agency. This
+repository is a from-scratch reimplementation of the architecture: it contains no production code,
+data or identifiers, and every advertiser, account and number in it is synthetic.
+
+The figures below describe the original system (December 2026). Nothing in this repository
+measures or reproduces them.
 
 | | Production |
 |---|---|
 | Deployable units | 45 Cloud Functions (Gen2) and 8 Cloud Run jobs, run by 71 Cloud Scheduler jobs |
 | Sources | Google Ads, DV360, CM360, Meta, TikTok, a regional ad network, Google Sheets, public APIs |
 | Warehouse | BigQuery: 121 bronze tables, 13 silver, 16 gold, 50+ SQL models |
-| Data volume | ~2.4 billion rows and ~590 GiB across the layers (December 2026). Bronze alone holds ~1 billion rows (230 GiB), and the largest table holds ~350 million |
-| Code | ~43k lines of Python, ~9k lines of SQL, 80+ test modules |
-| Delivery | 680+ commits and 155 merged pull requests in five months. CI runs the tests and a secret scan, and deploys only the packages a change reaches |
+| Data volume | ~2.4 billion rows and ~590 GiB across the layers; bronze alone ~1 billion rows (230 GiB), the largest table ~350 million |
+| Delivery | CI runs the tests and a secret scan, and deploys only the packages a change reaches |
 | Migration | Old and new pipelines ran side by side, with a table-by-table reconciliation of ~90 bronze pairs before the cut-over |
 | Consumers | Looker Studio dashboards for clients and planners, Google Sheets, a chat alert bot |
 
 I was responsible for the architecture, every collector, the silver and gold models, CI/CD,
-monitoring and the migration.
+monitoring and the migration. [docs/migration.md](docs/migration.md) separates what is known about
+that migration from what this repository reconstructs.
 
-## What this repository shows
+## What runs here
 
 ```mermaid
 flowchart LR
-    subgraph sources[Sources]
-        ga[Google Ads]
-        meta[Meta]
-        tt[TikTok]
-        dv[DV360]
-        cm[CM360]
+    subgraph sources[Synthetic sources]
+        apis[Google Ads, Meta, TikTok,<br/>DV360, CM360 APIs]
         sheet[Media plan sheet]
         fx[FX API]
     end
-    subgraph bronze[Bronze: raw, accumulating]
-        b1[(one table per source)]
+    subgraph bronze[Bronze]
+        b1[(one table per source,<br/>rolling window rewritten)]
     end
-    subgraph silver[Silver: one shape, USD, plan line]
-        s1[(media_daily)]
-        s2[(conversions_daily)]
-        s3[(media_plan, fx_rates)]
+    subgraph silver[Silver]
+        s1[(media_daily, conversions_daily,<br/>media_plan, fx_rates)]
     end
-    subgraph gold[Gold: what people read]
-        g1[(plan_line_daily)]
-        g2[(pacing)]
-        g3[(unmapped_spend)]
+    subgraph gold[Gold]
+        g1[(plan_line_daily, pacing,<br/>unmapped_spend)]
     end
-    sources -->|collectors, 07:00 + retry 10:30| bronze
-    bronze -->|SQL models, staged and swapped| silver --> gold
-    gold --> dash[Dashboards]
-    watch[Freshness watchdog] -.-> bronze
+    subgraph ops[Ops]
+        rl[(run_log, build_log)]
+        wd[Watchdog]
+    end
+    sources -->|collectors 07:00, retry 10:30| bronze
+    bronze -->|incremental MERGE or<br/>stage, check, swap| silver --> gold
+    bronze -. every account outcome .-> rl
+    silver -. every model build .-> rl
+    rl --> wd
+    wd -->|alerts| sink[Log sink]
+    legacy[(Simulated legacy<br/>warehouse)] -->|reconciliation| bronze
 ```
 
-The design decisions are the part worth reading. Each one came from a real failure mode:
+| Area | State | Where |
+|---|---|---|
+| Collectors with retries, contracts, duplicate and empty-answer handling | Implemented, against synthetic APIs | [`adtech/collectors/`](adtech/collectors), [`adtech/errors.py`](adtech/errors.py) |
+| Bronze write contract: windowed rewrite in one transaction, scoped by account | Implemented on DuckDB | [`adtech/warehouse.py`](adtech/warehouse.py) |
+| Silver and gold: incremental MERGE, unique keys, checks, atomic publication | Implemented on DuckDB | [`adtech/transform/`](adtech/transform) |
+| Run log, build log, structured logging, watchdog | Implemented | [`adtech/monitoring/`](adtech/monitoring), [`adtech/logging_setup.py`](adtech/logging_setup.py) |
+| Migration reconciliation and cut-over criteria | Implemented on a simulated legacy warehouse | [`adtech/migration/`](adtech/migration) |
+| BigQuery SQL for the same operations | Reference, parsed and rule-checked, never run against BigQuery | [`sql/bigquery/`](sql/bigquery) |
+| GCP infrastructure | Reference Terraform, validated, never applied | [`infra/terraform/`](infra/terraform) |
+| Real API clients and a BigQuery adapter | Not implemented | [docs/limitations.md](docs/limitations.md) |
 
-1. **Platforms restate the last days, so every run rewrites a rolling window.** The run deletes and
-   reinserts the window in one transaction, so history outside the window is never touched
-   ([`warehouse.replace_window`](adtech/warehouse.py)). Delivery uses 3 days and CM360 conversions
-   use 7, because view-through conversions keep arriving for a week.
-2. **A failed account is skipped, not cleared.** It stays out of the write scope and keeps
-   yesterday's rows, and the run goes on with the other accounts. One ERROR line names every
-   skipped account and its cause, e.g. `skipped: 9266...: 2` ([`collectors/base.py`](adtech/collectors/base.py)).
-3. **The retry run is stateless.** At 10:30 it refetches only the accounts whose rows were not
-   rewritten today. It reads that from `_loaded_at` in the table itself, so no state is kept
-   between runs ([`warehouse.stale_keys`](adtech/warehouse.py)).
-4. **A failure is loud, and the table stays untouched.** A run fails with no write when no
-   accounts are configured, when every account failed, or when a normal run found no rows at all.
-   A half-read media plan fails whole and lists the bad rows.
-5. **Transient and permanent errors are told apart.** A 429, a 5xx or a failed async job is
-   retried with a pause. A 403 is reported at once, since a retry would only delay the alert
-   ([`errors.py`](adtech/errors.py)).
-6. **Builds are staged, checked and swapped.** Each model is built into `_stg_<table>`, has to be
-   non-empty and pass its checks (spend converts to USD, every account is in the registry), and
-   only then replaces the table. A failed model leaves yesterday's table in place
-   ([`transform/runner.py`](adtech/transform/runner.py)).
-7. **A stale source is a warning, not a blocker.** Silver is built on what bronze has. The
-   freshness watchdog alerts once a table falls behind by its *data date*, not by its load time.
-8. **Configuration lives in the warehouse.** The account registry is a table, so adding or
-   pausing an account is an `INSERT`/`UPDATE` and needs no deploy.
-9. **Platform quirks are handled at the edge.** Each parser is unit-tested against them:
-   - Google Ads sends cost in micros and omits zero metrics.
-   - Meta reports one purchase under several action types, and its account ids need an `act_` prefix.
-   - TikTok returns errors inside an HTTP 200.
-   - DV360 and CM360 wrap their CSV data in preambles, totals rows and footers.
-   - The spreadsheet API drops trailing empty cells.
-10. **Every dollar is accounted for.** `gold_unmapped_spend` lists the spend no plan line covers:
-    campaigns named off-convention, plan-line typos, and delivery after the flight ended. A test
-    checks that the planned spend plus the unmapped spend equals the total spend.
+The guarantees the code keeps, each tested:
 
-## Demo
+- A failed account keeps yesterday's rows; the rest of the run is written, and the 10:30 retry run refetches only the accounts not rewritten today.
+- A failure is loud and leaves the table untouched: every write is one transaction, and a model that fails a check leaves the previous table published.
+- Errors are classified (auth, rate limit, transient, contract, suspicious empty, config); only rate limits and transient errors are retried, with exponential backoff, jitter and a time budget.
+- A response that breaks its contract (a renamed field, a conflicting duplicate, rows outside the window) fails that account instead of loading zeros.
+- An empty answer over rows the table already holds is held, not written, until an operator confirms it.
+- Reruns and backfills are idempotent: rerunning after a crash ends where one clean run ends.
+- Money is `DECIMAL` from the parser to gold; a test checks that planned plus unmapped spend equals total spend to the cent.
 
-`adtech demo` replays the daily schedule from the first day of the synthetic world. On the last
-morning one Meta account keeps failing through its retries and TikTok rate-limits once:
+## Documentation
 
-```
-WARNING adtech.errors: tiktok 3709192191522381366 failed (40100), retrying in 5 s
-ERROR   adtech.collectors.base: meta: skipped accounts keep their previous rows until the retry run; skipped: 926655215752976: 2
-INFO    adtech.transform.runner: built 7 tables
-INFO    adtech.collectors.base: google_ads [retry]: nothing stale in 2026-11-28..2026-11-30
-INFO    adtech.collectors.base: meta [retry] 2026-11-28..2026-11-30: 1 accounts, 9 rows
-INFO    adtech.transform.runner: built 7 tables
-
-line    advertiser        platform    objective    budget $  spent $  expected $  index   CPA $  status
-PL0012  Bluepeak Telecom  dv360       Video          20,000   20,230      19,000   1.06   92.80  on track
-PL0022  Corsa Motors      dv360       AlwaysOn       15,000    9,378      11,189   0.84  721.36  under
-...
-reason                             campaigns   spend $
-plan line not in the media plan            2  6,101.78
-delivered outside the flight               6  4,910.17
-no plan line in the campaign name          3  1,470.43
-```
-
-You can also run single steps against the same warehouse: `adtech collect --mode retry`,
-`adtech build --tables gold_pacing`, `adtech freshness`, `adtech report`. Add `--json-logs` to get
-log lines in the shape Cloud Logging parses.
+| | |
+|---|---|
+| [Architecture](docs/architecture.md) | Layers, tables, a day of runs, failure semantics, local vs BigQuery |
+| [Decisions](docs/decisions.md) | Short records of each design choice and its cost |
+| [Migration](docs/migration.md) | The migration case study and the reconciliation demo |
+| [Failure scenarios](docs/failure-scenarios.md) | Ten scenarios, what each guarantees and how it is checked |
+| [Data quality](docs/data-quality.md) | Contracts, checks, unique keys, reconciliation tolerances |
+| [Operations](docs/operations.md) | Run log, alerts, and runbooks for ten incident types |
+| [Infrastructure](docs/infrastructure.md) | Terraform, CI, deployment safety, cost |
+| [Known limitations](docs/limitations.md) | What this repository does not do or prove |
+| [BigQuery SQL](sql/bigquery/README.md) | The BigQuery form of each warehouse operation |
 
 ## Layout
 
 ```
 adtech/
-  collectors/        one module per source; base.py holds the shared run loop and failure semantics
-  sources/           synthetic.py: the deterministic world; fake_apis.py: APIs with their real quirks
-  transform/         runner.py and sql/<model>.sql, one file per silver or gold table
-  monitoring/        freshness watchdog
-  warehouse.py       the bronze write contract (windowed rewrite, scoped writes, atomic swap)
-  pipeline.py        the daily schedule as functions; cli.py on top of it
-tests/               hermetic: in-memory DuckDB, no network, no credentials
-docs/                architecture.md, decisions.md
+  collectors/      one module per source; base.py holds the run loop and failure semantics
+  sources/         synthetic.py: the deterministic world; fake_apis.py: APIs with their quirks and faults
+  transform/       runner.py and sql/<model>.sql, one file per silver or gold table
+  monitoring/      run log, watchdog, freshness
+  migration/       legacy simulation, table pairs (pairs.toml), reconciliation, cut-over readiness
+  devtools/        affected.py: which deployable units a change reaches
+  warehouse.py     the bronze write contract
+  pipeline.py      the daily schedule, backfills; cli.py on top of it
+  scenarios.py     the ten failure scenarios
+sql/bigquery/      BigQuery DDL, MERGE, publication, reconciliation and monitoring SQL
+infra/terraform/   reference infrastructure, not applied
+tests/             hermetic tests
+privacy-toolkit/   an unrelated project kept in this repository for now (see its SEPARATION.md)
 ```
-
-## Here vs. production
-
-| This repository | Production |
-|---|---|
-| DuckDB | BigQuery: DML transactions, tables partitioned by day and clustered by account |
-| `fake_apis.py` | Official SDKs and REST APIs, with credentials mounted as secrets and read inside the handler |
-| `adtech collect` / `adtech build` | One Cloud Function or Cloud Run job per collector; Cloud Scheduler for 07:00, 08:25, 10:30 and 11:25 |
-| JSON log lines | Cloud Logging, then an ERROR log sink, Pub/Sub and an alert bot that posts to the team chat |
-| `config_platform_accounts` | A config dataset in BigQuery with the account, report and freshness registries |
-| GitHub Actions: tests + demo | GitHub Actions: tests, secret scan, and a deploy of each package whose code or shared imports changed |
-
-More detail is in [docs/architecture.md](docs/architecture.md) and
-[docs/decisions.md](docs/decisions.md).

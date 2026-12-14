@@ -20,7 +20,7 @@ adtech = "adtech.cli:main"
 include = ["adtech*"]
 
 [tool.setuptools.package-data]
-adtech = ["transform/sql/*.sql"]
+adtech = ["transform/sql/*.sql", "migration/pairs.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

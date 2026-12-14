@@ -1,0 +1,115 @@
+# Table pairs reconciled before a cut-over: the legacy table, the new table, and how legacy
+# columns map onto the new ones. Each `columns` entry is `new column = legacy SQL expression`;
+# keys and measures must be among them. Tolerances: a measure differs when
+# |legacy - new| > max(abs_tolerance, rel_tolerance * |legacy|).
+#
+# The production migration reconciled ~90 bronze pairs; these six stand in for them.
+
+[cutover]
+# Every critical pair must PASS over at least this many dates.
+min_dates = 7
+# A day's total of any measure may differ by at most this share between the two warehouses.
+max_daily_drift_pct = 0.1
+
+[[pair]]
+name = "google_ads_campaign_daily"
+legacy = "legacy.gads_campaign_stats"
+target = "bronze_google_ads_campaign_daily"
+keys = ["date", "account_id", "campaign_id"]
+critical = true
+[pair.columns]
+date = "segment_date"
+account_id = "CAST(customer_id AS VARCHAR)"
+campaign_id = "CAST(campaign_id AS VARCHAR)"
+impressions = "impressions"
+clicks = "clicks"
+cost = "cost_micros / 1000000.0"
+[[pair.measures]]
+column = "impressions"
+[[pair.measures]]
+column = "cost"
+abs_tolerance = 0.01
+
+[[pair]]
+name = "meta_campaign_daily"
+legacy = "legacy.fb_insights"
+target = "bronze_meta_campaign_daily"
+keys = ["date", "account_id", "campaign_id"]
+critical = true
+[pair.columns]
+date = "CAST(date_start AS DATE)"
+account_id = "replace(account_id, 'act_', '')"
+campaign_id = "campaign_id"
+impressions = "impressions"
+spend = "spend"
+[[pair.measures]]
+column = "impressions"
+[[pair.measures]]
+column = "spend"
+abs_tolerance = 0.01
+
+[[pair]]
+name = "tiktok_campaign_daily"
+legacy = "legacy.tt_report"
+target = "bronze_tiktok_campaign_daily"
+keys = ["date", "account_id", "campaign_id"]
+critical = true
+[pair.columns]
+date = "CAST(stat_time_day AS DATE)"
+account_id = "advertiser_id"
+campaign_id = "campaign_id"
+impressions = "impressions"
+spend = "spend"
+[[pair.measures]]
+column = "impressions"
+[[pair.measures]]
+column = "spend"
+abs_tolerance = 0.01
+
+[[pair]]
+name = "dv360_io_daily"
+legacy = "legacy.dv360_io"
+target = "bronze_dv360_io_daily"
+keys = ["date", "account_id", "insertion_order_id"]
+critical = true
+[pair.columns]
+date = "report_date"
+account_id = "advertiser_id"
+insertion_order_id = "io_id"
+impressions = "impressions"
+revenue = "revenue_adv_currency"
+[[pair.measures]]
+column = "impressions"
+[[pair.measures]]
+column = "revenue"
+abs_tolerance = 0.01
+
+[[pair]]
+name = "cm360_conversions_daily"
+legacy = "legacy.cm_conversions"
+target = "bronze_cm360_conversions_daily"
+keys = ["date", "account_id", "campaign", "activity"]
+critical = true
+[pair.columns]
+date = "date"
+account_id = "CAST(advertiser_id AS VARCHAR)"
+campaign = "campaign"
+activity = "activity"
+conversions = "total_conversions"
+[[pair.measures]]
+column = "conversions"
+
+[[pair]]
+# Reference data from a public API: a difference is reported but does not block the cut-over.
+name = "fx_rates_daily"
+legacy = "legacy.fx_daily"
+target = "bronze_fx_rates_daily"
+keys = ["date", "currency"]
+critical = false
+[pair.columns]
+date = "date"
+currency = "currency"
+units_per_usd = "rate"
+[[pair.measures]]
+column = "units_per_usd"
+rel_tolerance = 0.0001

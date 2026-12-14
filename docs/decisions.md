@@ -201,3 +201,20 @@ here still contain the toolkit.
 
 **Cost.** A reader of this repository's history meets code that no longer lives here; the commit
 that removed it says where it went.
+
+## 17. A scheduled run reaches back over missed runs
+
+**Context.** A date gets its final restatement from the last run whose window covers it. When runs
+are missed, or one account fails for a whole day, the dates whose last rewrite fell in the gap keep
+an early number, and the next run's window has already moved past them. The first version of this
+branch left that to a manual backfill after every missed run.
+
+**Decision.** A scheduled run reads, per account, the last run day that wrote it from
+`ops_run_log` and starts its window `window_days - 1` days before it, if that is earlier than the
+usual start. The reach-back is capped at 14 days beyond the window; past that the run logs
+`catch_up_exceeded` with the backfill command, which the log-based alert picks up. Backfills do not
+count as written runs, and an explicit `window` (a backfill) never reaches back.
+
+**Cost.** The first run after a gap reads more days from each platform. The run log becomes an
+input of the window, so a lost run-log row makes the next run reach back further than needed: more
+reads, not wrong data.

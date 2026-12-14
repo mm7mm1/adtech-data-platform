@@ -32,7 +32,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from functools import partial
 from typing import Any, ClassVar, TypeVar
 
@@ -48,7 +48,7 @@ from adtech.errors import (
     classify,
     describe_failures,
 )
-from adtech.monitoring.runlog import unresolved_accounts
+from adtech.monitoring.runlog import last_written, unresolved_accounts
 from adtech.registry import Account, active_accounts
 from adtech.warehouse import Schema, Warehouse
 
@@ -162,10 +162,50 @@ class AccountCollector(Collector):
     key_column: ClassVar[str] = "account_id"
     # What identifies one row of a response; two rows with the same key are one record sent twice.
     natural_key: ClassVar[tuple[str, ...]] = ("date", "campaign_id")
+    # How many days beyond its window a scheduled run reaches back on its own after missed runs.
+    # A longer gap is a backfill, which an operator starts on purpose.
+    max_catch_up_days: ClassVar[int] = 14
 
     @abstractmethod
     def fetch_account(self, account: Account, start: date, end: date) -> list[dict[str, Any]]:
         """Rows of one account for [start, end], already in the bronze schema."""
+
+    def catch_up_start(self, ctx: RunContext, start: date, accounts: list[Account]) -> date:
+        """The window start that also covers what missed runs left unrestated.
+
+        A date gets its last rewrite from the run `window_days` after it. When an account was not
+        written on some days (the scheduler did not fire, or the account failed all day), the dates
+        whose last rewrite fell on those days keep an early, partial number. Reaching back to the
+        account's last written run day minus the window, plus one, rewrites exactly those.
+        """
+        last = last_written(self.wh, self.name, (a.account_id for a in accounts), before=ctx.today)
+        if not last:
+            return start  # a new warehouse or new accounts: nothing was left behind
+        wanted = min(day - timedelta(days=self.window_days - 1) for day in last.values())
+        if wanted >= start:
+            return start
+        floor = start - timedelta(days=self.max_catch_up_days)
+        if wanted < floor:
+            log.error(
+                "%s: missed runs left dates from %s unrestated, beyond the %d-day catch-up; run "
+                "`adtech backfill --collector %s --start %s --end %s`",
+                self.name,
+                wanted,
+                self.max_catch_up_days,
+                self.name,
+                wanted,
+                floor - timedelta(days=1),
+                extra={"event": "catch_up_exceeded"},
+            )
+            wanted = floor
+        log.warning(
+            "%s: catching up from %s after missed runs (the window starts at %s)",
+            self.name,
+            wanted,
+            start,
+            extra={"event": "catch_up"},
+        )
+        return wanted
 
     def run(
         self, ctx: RunContext, *, window: tuple[date, date] | None = None, only: Iterable[str] | None = None
@@ -191,6 +231,8 @@ class AccountCollector(Collector):
             if not accounts:
                 log.info("%s [retry]: nothing stale in %s..%s", self.name, start, end)
                 return summary
+        if window is None:
+            start = summary.start = self.catch_up_start(ctx, start, accounts)
 
         held_dates = self.wh.key_dates(self.table, self.key_column, start=start, end=end)
         pool: dict[str, list[dict[str, Any]]] = {}

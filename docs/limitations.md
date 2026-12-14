@@ -34,17 +34,18 @@ is a public, synthetic reconstruction and must not touch real APIs or create bil
 
 ## Behaviour to be aware of
 
-- **A missed day leaves one older number.** A date that leaves the rolling window during a gap keeps
-  the restatement it had (scenario 10). The next run does not fix it; a backfill does.
+- **Catch-up after missed runs is capped at 14 days.** Beyond that a backfill is needed
+  (`catch_up_exceeded` names it). A date read one day later than scheduled can be more mature than
+  an uninterrupted history would have it (CM360 in scenario 10); it is never less mature.
 - **Incremental builds trust the run log.** The rebuild window comes from `ops_run_log`; a lost
   run-log row narrows it. A change to a model's SQL or columns needs `--full-refresh`.
-- **The run log is best-effort.** A failure to write it is logged and does not fail the run, so the
-  data is never held hostage to the log; the watchdog then may report a missed run that happened.
+- **The run log is best-effort for scheduled runs.** A failure to write it is logged and does not
+  fail the run, so the data is never held hostage to the log; the watchdog then may report a missed
+  run that happened, and the next run reaches back as if it had been missed. Backfills fail instead,
+  because incremental silver finds their window only through the log.
 - **Unmapped error codes are `unknown`** and not retried until someone maps them. Exceptions of
   real client libraries (requests, google-api-core) are not mapped either: they would need to be
   translated into `PlatformError` at the client boundary to be retried.
-- **FX rates have no empty-answer hold.** A provider that answers an already stored day with an
-  older fixing replaces the stored rate.
 - **Bronze schema changes need a manual migration.** A write refuses a table whose columns differ
   from the code's schema; this branch changed FX and media-plan money from `DOUBLE` to `DECIMAL`, so
   a warehouse built before it needs `ALTER TABLE` or a rebuild from the APIs.

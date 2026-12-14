@@ -3,7 +3,7 @@
 import json
 import logging
 import random
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -245,3 +245,76 @@ def test_json_log_lines_carry_labels_and_fields():
 def test_run_ids_are_unique_per_run():
     at = datetime(2026, 10, 15, 7)
     assert RunContext(DAY, at=at).run_id != RunContext(DAY, at=at).run_id
+
+
+def _written_on(wh, account, day):
+    """A run-log row saying a scheduled run wrote this account's window on `day`."""
+    from adtech.monitoring.runlog import RUN_LOG_SCHEMA
+
+    row = dict.fromkeys(RUN_LOG_SCHEMA)
+    row.update(run_id="seed", run_date=day, collector="meta", mode="normal", account_id=account, status="written")
+    wh.append(RUN_LOG, RUN_LOG_SCHEMA, [row], loaded_at=datetime.combine(day, datetime.min.time()))
+
+
+def test_a_run_after_missed_days_reaches_back_over_them(wh, world, registry):
+    meta = collector(MetaCollector, wh, world)
+    for account in {a.accounts["meta"] for a in world.advertisers}:
+        _written_on(wh, account, date(2026, 10, 10))  # then nothing until DAY, 2026-10-15
+    summary = meta.run(RunContext(DAY))
+    # Dates 10-08 .. 10-11 had their last rewrite due on the missed days 10-11 .. 10-14.
+    assert (summary.start, summary.end) == (date(2026, 10, 8), date(2026, 10, 14))
+
+
+def test_a_gap_beyond_the_catch_up_limit_names_the_backfill(wh, world, registry, caplog):
+    meta = collector(MetaCollector, wh, world)
+    for account in {a.accounts["meta"] for a in world.advertisers}:
+        _written_on(wh, account, date(2026, 9, 1))
+    summary = meta.run(RunContext(DAY))
+    assert summary.start == date(2026, 10, 12) - timedelta(days=MetaCollector.max_catch_up_days)
+    assert any(
+        getattr(r, "event", None) == "catch_up_exceeded" and "adtech backfill" in r.getMessage() for r in caplog.records
+    )
+
+
+def test_a_backfill_fails_loudly_when_its_run_log_row_is_lost(wh, world, registry, monkeypatch):
+    import adtech.pipeline as pipeline
+
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pipeline, "record_run", broken)
+    with pytest.raises(RuntimeError, match="full-refresh"):
+        backfill(wh, collector(MetaCollector, wh, world), date(2026, 10, 1), date(2026, 10, 5), today=DAY)
+
+
+class _FxAnswer:
+    """An FX API that answers every day with the previous day's fixing, or without one currency."""
+
+    def __init__(self, real, *, shift=False, drop=None):
+        self.real, self.shift, self.drop = real, shift, drop
+
+    def daily(self, day):
+        body = self.real.daily(day - timedelta(days=1) if self.shift else day)
+        if self.drop:
+            body = {**body, "rates": {c: r for c, r in body["rates"].items() if c != self.drop}}
+        return body
+
+
+@pytest.mark.parametrize("answer", [{"shift": True}, {"drop": "EUR"}])
+def test_an_fx_answer_that_loses_a_stored_rate_is_refused(wh, world, answer):
+    from adtech.collectors.fx import FxCollector
+
+    real = Platforms.fake(world, DAY).fx
+    FxCollector(wh, real, sleep=no_sleep).run(RunContext(DAY))
+    before = wh.query("SELECT * EXCLUDE (_loaded_at) FROM bronze_fx_rates_daily ORDER BY ALL")
+    with pytest.raises(EmptyResponseError, match="no longer has"):
+        FxCollector(wh, _FxAnswer(real, **answer), sleep=no_sleep).run(RunContext(DAY))
+    assert wh.query("SELECT * EXCLUDE (_loaded_at) FROM bronze_fx_rates_daily ORDER BY ALL") == before
+    confirmed = RunContext(DAY, accept_empty=frozenset({"fx_rates"}))
+    if "drop" in answer:
+        FxCollector(wh, _FxAnswer(real, **answer), sleep=no_sleep).run(confirmed)
+        assert wh.scalar("SELECT count(*) FROM bronze_fx_rates_daily WHERE currency = 'EUR'") == 0
+    else:
+        # A window with no fixing at all is never written, confirmed or not.
+        with pytest.raises(RuntimeError, match="no fixing"):
+            FxCollector(wh, _FxAnswer(real, **answer), sleep=no_sleep).run(confirmed)

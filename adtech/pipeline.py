@@ -56,8 +56,14 @@ class DayResult:
         return not self.morning.failed and not self.retry.failed and all(b.ok for b in self.builds)
 
 
-def run_collector(collector: Collector, ctx: RunContext, **kwargs) -> tuple[RunSummary | None, BaseException | None]:
-    """One collector run, logged with its run id and recorded in the run log whatever happens."""
+def run_collector(
+    collector: Collector, ctx: RunContext, *, strict_log: bool = False, **kwargs
+) -> tuple[RunSummary | None, BaseException | None]:
+    """One collector run, logged with its run id and recorded in the run log whatever happens.
+
+    With `strict_log` a failed run-log write raises: a backfill's window reaches silver only through
+    its run-log row, so losing that row would leave silver quietly short of the correction.
+    """
     summary: RunSummary | None = None
     error: BaseException | None = None
     with bound(run_id=ctx.run_id, collector=collector.name):
@@ -75,9 +81,14 @@ def run_collector(collector: Collector, ctx: RunContext, **kwargs) -> tuple[RunS
             )
         try:
             record_run(collector.wh, ctx, collector.name, summary, error)
-        except Exception:
+        except Exception as exc:
             # The data write is already committed or rolled back; a lost log line must not stop the other collectors.
             log.exception("%s: writing the run log failed", collector.name, extra={"event": "run_log_failed"})
+            if strict_log:
+                raise RuntimeError(
+                    f"{collector.name}: the data was written but the run log was not, so an incremental build "
+                    "will not reach it; rerun the backfill, or run `adtech build --full-refresh`"
+                ) from exc
     return summary, error
 
 
@@ -119,7 +130,7 @@ def backfill(
     while chunk_start <= end:
         chunk_end = min(chunk_start + timedelta(days=chunk_days - 1), end)
         ctx = RunContext(today, BACKFILL, accept_empty=frozenset(accept_empty))
-        summary, error = run_collector(collector, ctx, window=(chunk_start, chunk_end), only=accounts)
+        summary, error = run_collector(collector, ctx, strict_log=True, window=(chunk_start, chunk_end), only=accounts)
         if error is not None:
             result.failed[f"{collector.name} {chunk_start}..{chunk_end}"] = error
         elif summary is not None:

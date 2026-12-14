@@ -2,7 +2,7 @@
 # field (adtech/logging_setup.py); Cloud Logging turns them into a metric and an alert.
 
 locals {
-  alert_events = ["collector_failed", "accounts_skipped", "model_failed", "alert", "run_log_failed"]
+  alert_events = ["collector_failed", "accounts_skipped", "model_failed", "alert", "run_log_failed", "catch_up_exceeded"]
   alert_filter = join(" ", [
     "resource.type=\"cloud_run_job\"",
     "severity>=ERROR",

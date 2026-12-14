@@ -22,6 +22,7 @@ from adtech.context import RETRY, RunContext
 from adtech.errors import PlatformError, RetryPolicy, call_with_retries
 from adtech.migration.demo import run_demo
 from adtech.monitoring.health import health_check
+from adtech.monitoring.runlog import RUN_LOG
 from adtech.pipeline import backfill, collect, no_sleep, run_collector, run_day, simulate
 from adtech.sources.fake_apis import (
     Always,
@@ -437,7 +438,7 @@ def missed_schedule() -> Scenario:
     s = Scenario(
         10,
         "A scheduled execution is missed",
-        "Two independent signals fire; the next run fills the gap; a backfill restores the restatement the gap lost",
+        "Two independent signals fire; the next run reaches back over the gap and restores an uninterrupted history",
     )
     world, missed, recovery = _world(), DAY - timedelta(days=2), DAY - timedelta(days=1)
     wh, reference = Warehouse(), Warehouse()
@@ -450,27 +451,23 @@ def missed_schedule() -> Scenario:
     run_day(wh, world, recovery, build_models=False)
     tables = [t for t in BRONZE if t != "bronze_sheets_media_plan"]
     s.check("the next run fills every date of the gap", all(_dates(wh, t) == _dates(reference, t) for t in tables))
-    # A date gets its final number on the last day its window covers it. For the date whose
-    # last day was the missed one, that never happened: it keeps the number of the day before.
-    s.check(
-        "exactly the dates that aged out during the gap keep an older number",
-        _differing_dates(wh, reference, "bronze_meta_campaign_daily") == {missed - timedelta(days=3)}
-        and _differing_dates(wh, reference, "bronze_google_ads_campaign_daily") == {missed - timedelta(days=3)}
-        # CM360's last restatement is 1% and often rounds away; when it shows, it is on this date only.
-        and _differing_dates(wh, reference, "bronze_cm360_conversions_daily") <= {missed - timedelta(days=7)},
+    # A date gets its final number from the last run its window covers it. For the date whose
+    # last run was the missed one, the next run has to reach one day further back than usual.
+    reached = wh.scalar(
+        f"SELECT window_start FROM {RUN_LOG} WHERE collector = 'meta' AND run_date = ? AND mode = 'normal' "
+        "AND account_id IS NULL",
+        [recovery],
     )
-    for collector in build_collectors(wh, Platforms.fake(world, recovery), sleep=no_sleep):
-        if isinstance(collector, AccountCollector):
-            backfill(
-                wh,
-                collector,
-                missed - timedelta(days=collector.window_days),
-                missed - timedelta(days=1),
-                today=recovery,
-            )
+    s.check("the next run reaches back over the gap", reached == missed - timedelta(days=3))
     s.check(
-        "a backfill of the missed day's windows restores an uninterrupted history",
-        all(_data(wh, t) == _data(reference, t) for t in tables),
+        "every delivery table equals an uninterrupted history, without a manual backfill",
+        all(_data(wh, t) == _data(reference, t) for t in tables if t != "bronze_cm360_conversions_daily"),
+    )
+    # CM360's date that aged out is read one day later than the schedule would have read it, so it
+    # can only be more mature than the reference, and only on that date.
+    s.check(
+        "CM360 differs at most on the date it read a day later",
+        _differing_dates(wh, reference, "bronze_cm360_conversions_daily") <= {missed - timedelta(days=7)},
     )
     return s
 

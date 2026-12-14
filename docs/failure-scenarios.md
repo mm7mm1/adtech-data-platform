@@ -17,16 +17,21 @@ APIs, no credentials. Code: [`adtech/scenarios.py`](../adtech/scenarios.py).
 | 7 | A transformation fails validation | The previous table stays published; downstream builds on it; the watchdog alerts | The EUR FX rates are deleted, so spend cannot convert to USD | `silver_media_daily` fails its check; the published table is unchanged; gold still builds on the previous silver; the watchdog raises `build_failed` | [Invalid transformation](operations.md#invalid-warehouse-transformation) |
 | 8 | A reconciliation mismatch during migration | Every injected defect is found and blocks the cut-over; a clean pair set is ready | The legacy warehouse gets the defects listed in [migration.md](migration.md#the-seeded-defects-and-what-the-demo-finds) | Not ready; the lost key, the double load and the stale value are found; float noise passes and is counted; a non-critical difference only warns; without defects the cut-over is ready | [migration.md](migration.md) |
 | 9 | A rerun after partial completion | Every write is atomic and idempotent: rerunning ends where one clean run ends | The Meta table's insert crashes after its delete, inside the transaction | The interrupted write rolled back; after the rerun every bronze table equals a clean run's | [Failed deployment](operations.md#failed-deployment) |
-| 10 | A scheduled execution is missed | Two independent signals fire; the next run fills the gap; a backfill restores the restatement the gap lost | A whole day of runs is skipped | The watchdog reports every missed run; freshness fires independently of the run log; the next run fills every date; exactly the dates that aged out of the window keep an older number; a backfill of the missed day's windows restores an uninterrupted history | [Freshness incident](operations.md#data-freshness-incident) |
+| 10 | A scheduled execution is missed | Two independent signals fire; the next run reaches back over the gap and restores an uninterrupted history | A whole day of runs is skipped | The watchdog reports every missed run; freshness fires independently of the run log; the next run fills every date; it starts one day earlier than its window; every delivery table then equals an uninterrupted history without a backfill; CM360 differs at most on the one date it read a day later | [Freshness incident](operations.md#data-freshness-incident) |
 
 ## What scenario 10 shows about rolling windows
 
-A missed day is not fully healed by the next run. Each run rewrites the last 3 days; a day's final
-restatement arrives on its third day. When the run of day D is missed, the date D-3 never gets
-that last rewrite, because by D+1 it has left the window. The next run fills every date, but D-3
-keeps its 97% number. The scenario checks that exactly those dates differ from an uninterrupted
-history, and that `adtech backfill` over the missed day's windows removes the difference. This is
-why the runbook for a missed run ends with a backfill, not with the next run.
+Each run rewrites the last 3 days; a day's final restatement arrives on its third day. When the
+run of day D is missed, the date D-3 would never get that last rewrite: by D+1 it has left the
+window, and it would keep its 97% number. So a scheduled run reads, per account, the last run day
+that wrote it (`ops_run_log`, normal and retry runs only) and starts its window early enough to
+cover every date whose last rewrite fell on a missed day. The scenario checks that the run after
+the gap starts one day early and that the delivery tables then equal an uninterrupted history.
+
+The reach-back is capped at 14 days beyond the window (`max_catch_up_days`). A longer gap is an
+incident: the run covers the 14 days, logs `catch_up_exceeded` at ERROR with the exact
+`adtech backfill` command for the rest, and the log-based alert fires. The same rule heals an
+account that failed for a whole day while the others were written.
 
 ## Running one scenario
 

@@ -113,6 +113,9 @@ empty for dates the table holds. Reproduced by scenario 6.
    so tomorrow's run does not raise the same alert.
 4. If every account of a collector comes back empty, the run fails and writes nothing: treat it as
    an outage of that integration.
+5. FX rates follow the same rule: an answer that no longer has a currency the table holds for that
+   day, or answers a stored day with an older fixing, fails `fx_rates` with `suspicious_empty` and
+   leaves the rates in place. Once the provider confirms it, rerun with `--accept-empty fx_rates`.
 
 ## Schema change or contract violation
 
@@ -165,9 +168,9 @@ not start a job. Reproduced by scenario 10.
 2. `missed_run` absent: the job ran but wrote nothing new; read its run-log row and route by class.
 3. Start the missed run by hand: `gcloud scheduler jobs run <job> --location us-central1`, or the
    `gcloud run jobs execute` command above.
-4. The next run fills every date, but a date that left the window during the gap keeps an older
-   number (see [failure-scenarios.md](failure-scenarios.md#what-scenario-10-shows-about-rolling-windows)):
-   backfill the gap's windows.
+4. The next run reaches back over the gap by itself (a `catch_up` WARNING names the start date;
+   see [failure-scenarios.md](failure-scenarios.md#what-scenario-10-shows-about-rolling-windows)).
+   Only a gap longer than 14 days needs a backfill: the `catch_up_exceeded` ERROR prints the command.
 
 ## Failed deployment
 
@@ -184,8 +187,8 @@ crashes midway rolls back, and the rerun ends where a clean run ends.
 
 ## Backfill recovery
 
-**When.** Any of the incidents above lasted longer than the collector's window, a platform
-restated old data (scenario 5), or a gap left a date with an older number (scenario 10).
+**When.** A platform restated data older than the window (scenario 5), an incident lasted longer
+than the 14-day catch-up (`catch_up_exceeded`), or data was lost before the window.
 
 ```bash
 adtech backfill --db adtech.duckdb --collector meta --start 2026-11-01 --end 2026-11-10 --accounts 926655215752976
@@ -197,5 +200,6 @@ adtech build --db adtech.duckdb
    be rerun.
 2. `--accounts` limits the write scope; other accounts' rows are untouched.
 3. The next build reads the backfill's window from the run log and rebuilds silver from there; no
-   date needs to be passed.
+   date needs to be passed. For that reason a backfill, unlike a scheduled run, fails when its
+   run-log row cannot be written: rerun it, or run `adtech build --full-refresh`.
 4. Verify: `adtech status` shows the `backfill` runs; compare the day totals before and after.

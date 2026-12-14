@@ -131,3 +131,21 @@ def unresolved_accounts(wh: Warehouse, collector: str, today: date) -> set[str]:
         [collector, today, NORMAL, RETRY],
     ).fetchall()
     return {account for account, status in rows if status not in ("written", "accepted_empty")}
+
+
+def last_written(wh: Warehouse, collector: str, accounts: Iterable[str], *, before: date) -> dict[str, date]:
+    """For each account, the last scheduled run day before `before` that wrote its window.
+
+    Backfills do not count: they rewrite a chosen range, not the window that day's run owns.
+    """
+    accounts = list(accounts)
+    if not accounts or not wh.table_exists(RUN_LOG):
+        return {}
+    placeholders = ", ".join(["?"] * len(accounts))
+    rows = wh.con.execute(
+        f"SELECT account_id, MAX(run_date) FROM {RUN_LOG} "
+        f"WHERE collector = ? AND mode IN (?, ?) AND status IN ('written', 'accepted_empty') AND run_date < ? "
+        f"AND account_id IN ({placeholders}) GROUP BY 1",
+        [collector, NORMAL, RETRY, before, *accounts],
+    ).fetchall()
+    return {account: day for account, day in rows}

@@ -369,7 +369,7 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("--mode", choices=[NORMAL, RETRY], default=NORMAL)
     c.add_argument("--only", nargs="+", metavar="COLLECTOR")
     c.add_argument(
-        "--accept-empty", nargs="+", metavar="ACCOUNT", help="accounts whose empty answer is confirmed as real"
+        "--accept-empty", nargs="+", metavar="ACCOUNT", help="accounts, or fx_rates, whose empty answer is real"
     )
     c.set_defaults(func=cmd_collect)
     bf = sub.add_parser("backfill", parents=[common], help="rewrite a date range of one collector, in chunks")

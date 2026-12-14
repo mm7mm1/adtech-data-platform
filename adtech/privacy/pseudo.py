@@ -16,7 +16,7 @@ import unicodedata
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
-from adtech.privacy_corpus import Span
+from adtech.privacy.corpus import Span
 
 TAGS = {"PERSON": "PERSON", "EMAIL_ADDRESS": "EMAIL", "PHONE_NUMBER": "PHONE"}
 # When detections of different types overlap, the longest one names the merged range; on a tie an

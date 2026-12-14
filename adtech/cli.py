@@ -141,7 +141,7 @@ def cmd_report(args) -> int:
 
 
 def cmd_privacy_demo(args) -> int:
-    from adtech.privacy_demo import run
+    from adtech.privacy.demo import run
 
     try:
         manifest = run(args.output)
@@ -159,7 +159,7 @@ def cmd_privacy_demo(args) -> int:
 
 
 def cmd_privacy_emails(args) -> int:
-    from adtech.privacy_emails_demo import run
+    from adtech.privacy.emails_demo import run
 
     # Presidio announces every recognizer at INFO, which would bury the manifest on stdout.
     logging.getLogger("presidio-analyzer").setLevel(logging.WARNING)

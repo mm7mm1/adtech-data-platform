@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from adtech.privacy_corpus import (
+from adtech.privacy.corpus import (
     Span,
     curate,
     grouped_split,
@@ -11,7 +11,7 @@ from adtech.privacy_corpus import (
     normalize,
     template_shingles,
 )
-from adtech.privacy_demo import redact
+from adtech.privacy.demo import redact
 
 
 def test_pinned_dataset_has_no_cross_split_matches():
@@ -63,7 +63,7 @@ def test_real_cli_exports_separate_outputs(tmp_path):
     pytest.importorskip("reportlab")
     pytest.importorskip("pypdf")
     from adtech.cli import main
-    from adtech.privacy_demo import extract_pdf
+    from adtech.privacy.demo import extract_pdf
 
     dest = tmp_path / "demo"
     assert main(["privacy-demo", "--output", str(dest)]) == 0

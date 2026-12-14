@@ -21,7 +21,8 @@ adtech = "adtech.cli:main"
 include = ["adtech*"]
 
 [tool.setuptools.package-data]
-adtech = ["transform/sql/*.sql", "privacy_data/corpus.json", "privacy_data/LICENSE"]
+adtech = ["transform/sql/*.sql"]
+"adtech.privacy" = ["data/corpus.json", "data/LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

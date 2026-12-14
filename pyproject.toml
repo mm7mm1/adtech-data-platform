@@ -34,7 +34,7 @@ target-version = "py311"
 select = ["E", "F", "I", "B", "UP"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["adtech", "privacy_toolkit"]
+known-first-party = ["adtech"]
 
 [tool.mypy]
 files = ["adtech"]

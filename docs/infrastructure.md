@@ -52,7 +52,6 @@ Choices worth knowing:
 | `lint` | `ruff check`, `ruff format --check` with the version pinned in `pyproject.toml` |
 | `typecheck` | `mypy` against the installed dependencies |
 | `test` (3.11, 3.12) | `pytest`; `adtech demo`; `adtech scenarios`; the migration demo is ready on clean data (exit 0) and blocked by the seeded defects (exit 3) |
-| `privacy-toolkit` | The separated project's own tests |
 | `terraform` | `fmt -check`, `init -backend=false`, `validate`: no credentials, no plan |
 | `secret-scan` | gitleaks over the full history |
 | `deploy-plan` | Which deployable units the pull request reaches (`python -m adtech.devtools.affected`), written to the job summary |

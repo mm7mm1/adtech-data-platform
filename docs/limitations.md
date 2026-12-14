@@ -62,8 +62,3 @@ is a public, synthetic reconstruction and must not touch real APIs or create bil
 - **Costs are list-price arithmetic** (December 2026), not bills. Cloud Monitoring alerting pricing
   was not verified and is not in the estimate.
 - **Production figures** in the README describe the original system; nothing here measures them.
-
-## Scope
-
-- `privacy-toolkit/` is unrelated to the pipeline and kept in this repository only until its
-  extraction is approved (`privacy-toolkit/SEPARATION.md`).

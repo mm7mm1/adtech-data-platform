@@ -194,8 +194,10 @@ it deploys or that the IAM is sufficient. That needs one apply in a sandbox proj
 **Context.** Mailbox and document redaction demos sat inside the `adtech` package, with their own
 heavy NLP dependencies, and had nothing to do with paid-media reporting.
 
-**Decision.** They moved to `privacy-toolkit/`, a separate installable project with its own tests
-and CI job, still in this repository. `privacy-toolkit/SEPARATION.md` has the command that would
-extract it, with history, into its own repository.
+**Decision.** They moved first to `privacy-toolkit/`, a separate installable project inside this
+repository, and then, with their history, to a repository of their own (private for now). The
+extraction ran in an isolated clone; this repository's history was not rewritten, so older commits
+here still contain the toolkit.
 
-**Cost.** Two projects share one repository until that extraction is approved.
+**Cost.** A reader of this repository's history meets code that no longer lives here; the commit
+that removed it says where it went.

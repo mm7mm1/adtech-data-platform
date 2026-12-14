@@ -78,21 +78,6 @@ jobs:
           adtech migration-demo --db "$RUNNER_TEMP/defects.duckdb" --report "$RUNNER_TEMP/report.json" || code=$?
           test "$code" -eq 3
 
-  privacy-toolkit:
-    # A separate project that shares the repository (privacy-toolkit/SEPARATION.md); its end-to-end
-    # tests need the spaCy model and skip without it.
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.11"
-      - run: pip install -e 'privacy-toolkit[dev]'
-      - run: pytest privacy-toolkit/tests
-
   terraform:
     # Syntax and provider-schema checks only: no backend, no credentials, no plan against a project.
     runs-on: ubuntu-latest

@@ -121,5 +121,4 @@ adtech/
 sql/bigquery/      BigQuery DDL, MERGE, publication, reconciliation and monitoring SQL
 infra/terraform/   reference infrastructure, not applied
 tests/             hermetic tests
-privacy-toolkit/   an unrelated project kept in this repository for now (see its SEPARATION.md)
 ```

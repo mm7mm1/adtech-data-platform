@@ -7,8 +7,9 @@ datasets per layer, two representative tables (partitioned, clustered, partition
 the raw-response bucket, Secret Manager containers, three service accounts with dataset- and
 job-level grants, one Cloud Run job per collector plus the build job, Cloud Scheduler entries, a
 log-based alert and an optional budget. It is validated (`fmt`, `init -backend=false`, `validate`)
-in CI and has **never been applied**; applied as it is, the jobs would run the local pipeline on an
-empty DuckDB file (see its README). Its [README](../infra/terraform/README.md) has the IAM table,
+in CI and has **never been applied**. The jobs write to its BigQuery datasets through
+`adtech/bigquery.py`, but would load synthetic data, and the stack is not ready to apply (its README
+says why). Its [README](../infra/terraform/README.md) has the IAM table,
 the deploy steps, a list-price cost estimate (about $0.40 a month for the dev stack, almost all of it
 Cloud Scheduler) and cleanup.
 

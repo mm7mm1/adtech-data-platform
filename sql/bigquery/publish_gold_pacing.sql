@@ -1,4 +1,4 @@
--- Full models (Warehouse.swap locally). Gold tables are small and rebuilt whole.
+-- Full models (BaseWarehouse.swap; adtech/bigquery.py publishes with the copy job of step 3). Gold tables are small and rebuilt whole.
 -- 1. Build into a staging table. DDL is not allowed inside a transaction, so the build, the
 --    checks and the publication are separate steps, and a failure at any step leaves the
 --    published table as it was.

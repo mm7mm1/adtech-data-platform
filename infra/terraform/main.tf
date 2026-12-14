@@ -1,8 +1,16 @@
 locals {
   protected = var.environment == "prod"
   layers    = ["config", "bronze", "silver", "gold", "ops"]
-  # Run on the real date in the scheduler's time zone; without it the CLI uses the demo calendar.
-  clock_env = { ADTECH_CLOCK = "system", TZ = var.time_zone }
+  # Run on the real date in the scheduler's time zone (without it the CLI uses the demo calendar),
+  # against the BigQuery datasets below instead of a DuckDB file that dies with the container.
+  job_env = {
+    ADTECH_CLOCK               = "system"
+    TZ                         = var.time_zone
+    ADTECH_WAREHOUSE           = "bigquery"
+    ADTECH_BQ_PROJECT          = var.project_id
+    ADTECH_BQ_LOCATION         = var.bigquery_location
+    ADTECH_BQ_MAX_BYTES_BILLED = tostring(var.max_bytes_billed)
+  }
 
   # The scheduler starts every collector at 07:00 and its retry run at 10:30 (adtech/context.py).
   schedules = {
@@ -45,7 +53,7 @@ module "collector" {
   schedules             = local.schedules
   time_zone             = var.time_zone
   deletion_protection   = local.protected
-  env = merge(local.clock_env, {
+  env = merge(local.job_env, {
     RAW_BUCKET = google_storage_bucket.raw.name
   })
 
@@ -67,7 +75,7 @@ module "transform" {
   max_retries           = 0
   time_zone             = var.time_zone
   deletion_protection   = local.protected
-  env                   = local.clock_env
+  env                   = local.job_env
   schedules = {
     morning = { cron = "25 8 * * *", args = ["build"] }
     retry   = { cron = "25 11 * * *", args = ["build"] }

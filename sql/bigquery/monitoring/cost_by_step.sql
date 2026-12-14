@@ -1,6 +1,6 @@
--- Query cost per pipeline step over the last 30 days. A BigQuery adapter would label each job
--- (step=collector|build|watchdog, model=...); the local pipeline sets no labels, and unlabelled
--- jobs show up as '(none)'.
+-- Query cost per pipeline step over the last 30 days. adtech/bigquery.py labels every job:
+-- step=collector|build|watchdog (or the CLI command), model=the model or collector it ran for.
+-- Jobs from elsewhere carry no labels and show up as '(none)'.
 -- On-demand price: USD 6.25 per TiB billed in the US multi-region (cloud.google.com/bigquery/pricing,
 -- checked 2026-12); the first TiB each month is free. Use the region of the datasets in the
 -- INFORMATION_SCHEMA qualifier.

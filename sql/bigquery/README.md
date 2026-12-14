@@ -1,18 +1,22 @@
 # BigQuery reference SQL
 
-The local pipeline runs on DuckDB. These files are the BigQuery statements the same operations
-map to. They are **not executed in CI**: CI parses every file with sqlglot's BigQuery dialect and
-checks the rules below (tests/test_bigquery_sql.py). Running them needs a project and the tables
-from infra/terraform; nothing here has been measured on BigQuery, so no file claims a cost or speed.
+The pipeline runs on DuckDB locally and on BigQuery through `adtech/bigquery.py`
+(`--warehouse bigquery`). These files are the reviewable form of the statements that adapter sends.
+They are **not executed in CI**: CI parses every file with sqlglot's BigQuery dialect and checks the
+rules below (tests/test_bigquery_sql.py); tests/test_bigquery_warehouse.py holds the SQL the adapter
+generates to the same rules, against a mocked client. Nothing here or there has run on BigQuery, so
+no file claims a cost or speed.
 
-| Local (DuckDB) | BigQuery | File |
+| Operation | What `adtech/bigquery.py` does | File |
 |---|---|---|
-| `Warehouse.replace_window` | multi-statement transaction: DELETE the window for the refetched accounts, INSERT from a load table, ASSERT | `bronze_replace_window.sql` |
-| `runner.merge_sql` (incremental silver) | MERGE with a constant date filter in ON and in `WHEN NOT MATCHED BY SOURCE` | `silver_media_daily_merge.sql` |
-| `Warehouse.swap` (full models) | build a staging table, ASSERT, publish with a copy or query job using `WRITE_TRUNCATE` | `publish_gold_pacing.sql` |
-| `migration/reconcile.py` | a simplified form across two projects: keys, legacy duplicates, measures with an absolute tolerance (no relative tolerance or daily drift) | `reconcile_pair.sql` |
-| `runner.incremental_since` | the recompute range from `ops.run_log` | `incremental_since.sql` |
-| `monitoring/health.py` | freshness and volume from partition metadata; cost per pipeline step | `monitoring/*.sql` |
+| `replace_window` / `replace_table` | load job to `ops.load_<table>` (WRITE_TRUNCATE); one script: ASSERT the load table's row count, then a transaction that DELETEs the window for the refetched accounts (`IN UNNEST(@scope)`; `WHERE TRUE` for a snapshot) and INSERTs from the load table. The rows' window and scope are checked in Python before the load (the file's first ASSERT does it in SQL) | `bronze_replace_window.sql` |
+| `runner.merge_sql` (incremental silver) | the DuckDB MERGE translated by sqlglot, with constant date filters in ON and in `WHEN NOT MATCHED BY SOURCE`, sent between BEGIN and COMMIT TRANSACTION; the staging table is dropped after the commit | `silver_media_daily_merge.sql` |
+| `swap` (full models) | the model's SQL translated into `CREATE OR REPLACE TABLE <layer>._stg_<table> [PARTITION BY ...] AS`, the checks as queries, then a copy job with `WRITE_TRUNCATE` | `publish_gold_pacing.sql` |
+| `append` (run log, build log) | one load job, `WRITE_APPEND` | |
+| `max_date` (freshness) | `INFORMATION_SCHEMA.PARTITIONS` for a day-partitioned column | `monitoring/freshness_and_volume.sql` |
+| every query job | `maximum_bytes_billed` and the labels `step`, `model` | `monitoring/cost_by_step.sql` |
+| `migration/reconcile.py` | not ported: the reconciliation runs on DuckDB only. The file is a simplified form across two projects: keys, legacy duplicates, measures with an absolute tolerance (no relative tolerance or daily drift) | `reconcile_pair.sql` |
+| `runner.incremental_since` | the same two queries as DuckDB, translated; the file is the single-query form | `incremental_since.sql` |
 
 Naming: a local table `bronze_meta_campaign_daily` is `bronze.meta_campaign_daily` here, one
 dataset per layer, so IAM can be granted per layer (infra/terraform/iam.tf).

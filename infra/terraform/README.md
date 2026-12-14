@@ -4,12 +4,20 @@ A minimal, validated description of how this platform maps onto Google Cloud.
 It has **not been applied**: no resource in this directory has been created by
 this repository, and the costs below are list-price arithmetic, not a bill.
 
-**Do not apply it as it is.** The image runs the local pipeline: every Cloud
-Run execution would start on an empty DuckDB file inside the container, call
-the synthetic APIs, and lose what it wrote when it exits. The builds would fail
-for lack of bronze data and the watchdog would raise freshness and missed-run
-alerts every day. It describes the target shape (identities, grants, schedules,
-alerting) until a BigQuery warehouse adapter and real API clients exist.
+**Not ready to apply.** The jobs now write to the BigQuery datasets below
+(`ADTECH_WAREHOUSE=bigquery`, `adtech/bigquery.py`), so what a run writes
+outlives the container. What still stands in the way:
+
+- the collectors call the synthetic APIs, so the datasets would fill with
+  synthetic data (there are no real API clients yet);
+- the default `collectors` map deploys two of the seven collectors, while the
+  watchdog expects all seven and their retry runs, so it would report missed
+  runs every day;
+- the account registry (`config.platform_accounts`) must be seeded once by
+  someone who may write the `config` dataset (`adtech seed-registry --warehouse
+  bigquery --project <id>`); the collectors may only read it, and `collect`
+  never writes it on BigQuery;
+- the adapter has not run against BigQuery: its tests use a mocked client.
 
 ## What it describes
 
@@ -71,7 +79,9 @@ Not run by this repository. In order:
 5. `terraform apply dev.tfplan`.
 6. Add secret versions outside Terraform, for example:
    `printf '%s' "$TOKEN" | gcloud secrets versions add meta-access-token --data-file=-`
-7. Run one job by hand before trusting the schedule:
+7. Seed the account registry once, as a person allowed to write `config`:
+   `adtech seed-registry --warehouse bigquery --project <id>`
+8. Run one job by hand before trusting the schedule:
    `gcloud run jobs execute collect-meta --region us-central1 --args=collect,--only,meta,--mode,retry,--json-logs`
 
 `deletion_protection` is on for Cloud Run jobs and BigQuery tables when
@@ -79,13 +89,28 @@ Not run by this repository. In order:
 
 ## What the image does today
 
-The image runs the CLI in this repository: synthetic APIs and a local DuckDB
-file that does not outlive an execution. The collectors do not read
-`META_ACCESS_TOKEN` or `RAW_BUCKET`, and nothing queries BigQuery, so the
-BigQuery grants and the secret are unused. The jobs set `ADTECH_CLOCK=system`
-and `TZ`, so they run for the real date. The default `collectors` map deploys
-two collectors, while the watchdog expects all seven and their retry runs
-(12 a day). `sql/bigquery/` holds the statements a BigQuery adapter would run.
+The image runs the CLI in this repository with the `bigquery` extra installed.
+Every job gets `ADTECH_WAREHOUSE=bigquery`, `ADTECH_BQ_PROJECT`,
+`ADTECH_BQ_LOCATION` (`var.bigquery_location`) and `ADTECH_BQ_MAX_BYTES_BILLED`
+(`var.max_bytes_billed`, 10 GiB by default, the cap per query job), plus
+`ADTECH_CLOCK=system` and `TZ` so they run for the real date. The client uses
+the job's service account through Application Default Credentials.
+
+What the jobs do in BigQuery, and the grants it relies on:
+
+| Job | Writes | Reads |
+|---|---|---|
+| `collect-*` | `bronze.<table>` (created on first write: day-partitioned on `date`, clustered on the account, partition filter required); `ops.load_bronze_<table>`, a load table dropped after each write; `ops.run_log` (load jobs, `WRITE_APPEND`) | `config.platform_accounts`, `ops.run_log` |
+| `build-models` (`build`) | `silver.*`, `gold.*` and their `_stg_*` staging tables (CTAS, copy jobs, MERGE); `ops.build_log` | `config`, `bronze`, `silver`, `ops` |
+| `build-models` (`health`) | nothing | `bronze` (and its `INFORMATION_SCHEMA.PARTITIONS`), `config`, `ops` |
+
+These fit the grants below: the collector edits `bronze` and `ops` and reads
+`config`; the transform account reads `config` and `bronze` and edits `silver`,
+`gold` and `ops`; both run jobs with `roles/bigquery.jobUser`. Every job is
+labelled `step` (`collector`, `build`, `watchdog`) and `model` (the collector or
+model), which `sql/bigquery/monitoring/cost_by_step.sql` groups by. The
+collectors still do not read `META_ACCESS_TOKEN` or `RAW_BUCKET`, so the secret
+and the bucket are unused.
 
 ## Estimated monthly cost of the dev stack
 

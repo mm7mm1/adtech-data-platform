@@ -73,13 +73,13 @@ flowchart LR
 | Area | State | Where |
 |---|---|---|
 | Collectors with retries, contracts, duplicate and empty-answer handling | Implemented, against synthetic APIs | [`adtech/collectors/`](adtech/collectors), [`adtech/errors.py`](adtech/errors.py) |
-| Bronze write contract: windowed rewrite in one transaction, scoped by account | Implemented on DuckDB | [`adtech/warehouse.py`](adtech/warehouse.py) |
-| Silver and gold: incremental MERGE, unique keys, checks, atomic publication | Implemented on DuckDB | [`adtech/transform/`](adtech/transform) |
+| Bronze write contract: windowed rewrite in one transaction, scoped by account | Implemented on DuckDB; on BigQuery through an adapter tested against a mocked client, never run on BigQuery | [`adtech/warehouse.py`](adtech/warehouse.py), [`adtech/bigquery.py`](adtech/bigquery.py) |
+| Silver and gold: incremental MERGE, unique keys, checks, atomic publication | Implemented on DuckDB; the same on BigQuery, untested there | [`adtech/transform/`](adtech/transform) |
 | Run log, build log, structured logging, watchdog | Implemented | [`adtech/monitoring/`](adtech/monitoring), [`adtech/logging_setup.py`](adtech/logging_setup.py) |
 | Migration reconciliation and cut-over criteria | Implemented on a simulated legacy warehouse | [`adtech/migration/`](adtech/migration) |
 | BigQuery SQL for the same operations | Reference, parsed and rule-checked, never run against BigQuery | [`sql/bigquery/`](sql/bigquery) |
 | GCP infrastructure | Reference Terraform, validated, never applied | [`infra/terraform/`](infra/terraform) |
-| Real API clients and a BigQuery adapter | Not implemented | [docs/limitations.md](docs/limitations.md) |
+| Real API clients | Not implemented | [docs/limitations.md](docs/limitations.md) |
 
 The guarantees the code keeps, each tested:
 

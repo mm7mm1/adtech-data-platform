@@ -1,9 +1,11 @@
 # Operations
 
 How the platform reports on itself, and what to do when it reports a problem. Local commands run
-against the DuckDB file; the production equivalents assume the Terraform reference names
-(`ops.run_log`, job `collect-<source>`, region `us-central1`) and are written down, not tested
-against a live project.
+against the DuckDB file; with `--warehouse bigquery --project <id>` (or `ADTECH_WAREHOUSE` and
+`ADTECH_BQ_PROJECT`) the same `status`, `health`, `freshness`, `build` and `backfill` commands run
+against BigQuery. The production equivalents assume the Terraform reference names (`ops.run_log`,
+job `collect-<source>`, region `us-central1`) and are written down, not tested against a live
+project.
 
 ## What a run leaves behind
 

@@ -26,6 +26,12 @@ variable "bigquery_location" {
   default     = "US"
 }
 
+variable "max_bytes_billed" {
+  description = "Cap on the bytes one query job of the pipeline may bill; a query over it fails instead of running."
+  type        = number
+  default     = 10737418240 # 10 GiB
+}
+
 variable "collector_image" {
   description = "Container image with the adtech package, e.g. us-central1-docker.pkg.dev/<project>/adtech/adtech:<tag>."
   type        = string

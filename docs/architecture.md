@@ -5,11 +5,11 @@
 | Component | Implemented here | Simulated | Documented only | Missing |
 |---|---|---|---|---|
 | Collectors (5 ad platforms, sheet, FX) | Run loop, retries, contracts, dedupe, empty-answer hold, per-account isolation, pagination guards | APIs: `sources/fake_apis.py` serves a deterministic world in the real response shapes, with scripted faults | | Real API clients, OAuth, quota handling against live APIs |
-| Bronze write contract | Windowed rewrite in one transaction, scoped by account; backfill in chunks | DuckDB stands in for BigQuery | BigQuery form in `sql/bigquery/bronze_replace_window.sql` | A BigQuery adapter |
-| Silver and gold | Incremental MERGE, full rebuild, unique keys, checks, atomic swap | DuckDB | `sql/bigquery/silver_media_daily_merge.sql`, `publish_gold_pacing.sql` | |
+| Bronze write contract | Windowed rewrite in one transaction, scoped by account; backfill in chunks; on DuckDB and on BigQuery (`adtech/bigquery.py`: load job, then one transaction) | The BigQuery client is mocked in the tests | BigQuery form in `sql/bigquery/bronze_replace_window.sql` | A run against BigQuery |
+| Silver and gold | Incremental MERGE, full rebuild, unique keys, checks, atomic swap, on either warehouse | BigQuery SQL is translated from the DuckDB models by sqlglot and checked against a mocked client | `sql/bigquery/silver_media_daily_merge.sql`, `publish_gold_pacing.sql` | A run against BigQuery |
 | Observability | Run log, build log, JSON logs in Cloud Logging's shape, watchdog with six alert kinds | Alerts go to a log sink or memory | Log-based metric and alert policy in Terraform; monitoring SQL | Alert delivery (chat bot, paging) |
 | Migration | Reconciliation engine, cut-over criteria, JSON report | The legacy warehouse is built from the new one with seeded defects | Case study in `migration.md` | The original legacy schemas |
-| Infrastructure | | | Terraform for datasets, tables, bucket, IAM, Cloud Run jobs, Scheduler, secrets, monitoring | Never applied; no image is published |
+| Infrastructure | The jobs select BigQuery through `ADTECH_WAREHOUSE` | | Terraform for datasets, tables, bucket, IAM, Cloud Run jobs, Scheduler, secrets, monitoring | Never applied; no image is published |
 | CI/CD | Lint, types, tests, scenarios, migration demo, Terraform validate, secret scan, deploy plan | | | Deployment (nothing deploys from this repository) |
 
 ## Layers
@@ -97,17 +97,30 @@ days against the synthetic world.
 | A model fails, comes out empty, duplicates a key or breaks a check | | The previous table stays published; independent models still build; `ops_build_log` says `failed` |
 | A source has no load today | | Models build on what is there; the watchdog reports the lag |
 
-## Local simulation vs BigQuery
+## DuckDB and BigQuery
+
+The pipeline writes against `BaseWarehouse` (`adtech/warehouse.py`). `Warehouse` is DuckDB: tests,
+demos, scenarios and the migration demo. `BigQueryWarehouse` (`adtech/bigquery.py`) is selected
+with `--warehouse bigquery --project <id>` or `ADTECH_WAREHOUSE=bigquery` and `ADTECH_BQ_PROJECT`,
+which the Terraform jobs set; it serves `collect`, `backfill`, `build`, `health`, `status`,
+`freshness`, `report` and `seed-registry`. SQL is written once, in DuckDB's dialect with `?`
+placeholders and local names (`bronze_meta_campaign_daily`); the adapter translates it with sqlglot
+into GoogleSQL with named parameters and one dataset per layer (`` `project`.bronze.meta_campaign_daily ``).
+What cannot be written portably is a method with one implementation per engine: `max_date`
+(freshness), `fingerprint` (the config inputs of an incremental model), `create_table_as`
+(partitioning), `swap`, `transaction`. The client library's errors become `PlatformError("bigquery")`
+with a failure class, so the run log and the alerts classify a warehouse failure like a platform's.
 
 | | Here (DuckDB) | BigQuery |
 |---|---|---|
-| Window rewrite | `DELETE` + `INSERT` in one transaction | The same in a multi-statement transaction; the `DELETE` filters `date` with constants so it prunes partitions |
+| Window rewrite | `DELETE` + `INSERT` in one transaction | A load job into `ops.load_<table>`, then `DELETE` + `INSERT ... SELECT` in one multi-statement transaction; the `DELETE` filters `date` with parameters so it prunes partitions |
 | Concurrent writers | One process | Two mutating transactions on one table: one aborts. One Cloud Run task per collector avoids it |
 | Incremental MERGE | `MERGE ... WHEN NOT MATCHED BY SOURCE AND t.date >= since THEN DELETE` | Same syntax; without the constant date filter the `BY SOURCE` branch scans the whole target |
-| Publication | `CREATE OR REPLACE` inside a transaction | DDL is not allowed in a transaction on permanent tables; publish with a `WRITE_TRUNCATE` copy job, which is atomic |
+| Publication | `CREATE OR REPLACE` inside a transaction | DDL is not allowed in a transaction on permanent tables; the staging table is built by `CREATE OR REPLACE TABLE ... AS`, then published with a `WRITE_TRUNCATE` copy job, which is atomic |
+| Log tables | `INSERT` in a transaction | One `WRITE_APPEND` load job |
 | Money | `DECIMAL(18,6)` | `NUMERIC` (precision 38, scale 9) |
-| Checks | Queries that must return zero rows | `ASSERT` inside the transaction: a failure rolls everything back |
-| Cost guard | none | A required partition filter on the large tables (in the DDL); `maximum_bytes_billed` per query is for the adapter to set, nothing sets it yet |
+| Checks | Queries that must return zero rows | The same queries on the staging table, before anything is published (`sql/bigquery/` shows the `ASSERT` form) |
+| Cost guard | none | Bronze tables require a partition filter, so every bronze read in the models filters `date`; `maximum_bytes_billed` on every query job (`--max-bytes-billed`, 10 GiB by default); labels `step` and `model` for `monitoring/cost_by_step.sql` |
 
 [`sql/bigquery/README.md`](../sql/bigquery/README.md) has the statements and the rules the tests
 check on them.

@@ -1,4 +1,4 @@
--- Incremental silver (runner.merge_sql locally). @since DATE comes from incremental_since.sql:
+-- Incremental silver (runner.merge_sql, run through BigQueryWarehouse.transaction()). @since DATE comes from incremental_since.sql:
 -- the model's lookback or the oldest bronze window rewritten since the last build. The constant
 -- filter on date in USING, ON and NOT MATCHED BY SOURCE is what lets BigQuery prune partitions
 -- of both tables; without it, NOT MATCHED BY SOURCE would scan and could delete all history.

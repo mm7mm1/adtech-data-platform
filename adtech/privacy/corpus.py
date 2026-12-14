@@ -88,7 +88,7 @@ def grouped_split(examples: list[Example]) -> dict[str, list[Example]]:
     ordered = sorted(components, key=lambda group: (-len(group), min(exact[i] for i in group), min(group)))
     counts = {name: 0 for name in SPLITS}
     targets = dict(zip(SPLITS, (0.8, 0.1, 0.1), strict=True))
-    result = {name: [] for name in SPLITS}
+    result: dict[str, list[Example]] = {name: [] for name in SPLITS}
     for n, group in enumerate(ordered):
         available = [name for name in SPLITS if not result[name]]
         candidates = available if len(ordered) - n == len(available) else SPLITS

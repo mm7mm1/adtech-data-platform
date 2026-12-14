@@ -69,11 +69,13 @@ class Cm360Collector(AccountCollector):
     window_days = 7
 
     def fetch_account(self, account: Account, start: date, end: date) -> list[dict[str, Any]]:
-        if not account.report_id:
+        # A local, so the narrowing to str holds inside the poll lambda.
+        report_ref = account.report_id
+        if not report_ref:
             raise ValueError(f"cm360 advertiser {account.account_id} has no report_id in the registry")
-        file_id = self.api.run_report(account.report_id, account.account_id, start, end)
-        self.poll(lambda: self._ready(account.report_id, file_id), f"cm360 file {file_id}")
-        return parse_report(self.api.download(account.report_id, file_id), account.account_id)
+        file_id = self.api.run_report(report_ref, account.account_id, start, end)
+        self.poll(lambda: self._ready(report_ref, file_id), f"cm360 file {file_id}")
+        return parse_report(self.api.download(report_ref, file_id), account.account_id)
 
     def _ready(self, report_id: str, file_id: str) -> bool | None:
         status = self.api.get_file(report_id, file_id)["status"]

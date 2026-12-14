@@ -7,7 +7,7 @@
 | Collectors (5 ad platforms, sheet, FX) | Run loop, retries, contracts, dedupe, empty-answer hold, per-account isolation, pagination guards | APIs: `sources/fake_apis.py` serves a deterministic world in the real response shapes, with scripted faults | | Real API clients, OAuth, quota handling against live APIs |
 | Bronze write contract | Windowed rewrite in one transaction, scoped by account; backfill in chunks | DuckDB stands in for BigQuery | BigQuery form in `sql/bigquery/bronze_replace_window.sql` | A BigQuery adapter |
 | Silver and gold | Incremental MERGE, full rebuild, unique keys, checks, atomic swap | DuckDB | `sql/bigquery/silver_media_daily_merge.sql`, `publish_gold_pacing.sql` | |
-| Observability | Run log, build log, JSON logs in Cloud Logging's shape, watchdog with five alert kinds | Alerts go to a log sink or memory | Log-based metric and alert policy in Terraform; monitoring SQL | Alert delivery (chat bot, paging) |
+| Observability | Run log, build log, JSON logs in Cloud Logging's shape, watchdog with six alert kinds | Alerts go to a log sink or memory | Log-based metric and alert policy in Terraform; monitoring SQL | Alert delivery (chat bot, paging) |
 | Migration | Reconciliation engine, cut-over criteria, JSON report | The legacy warehouse is built from the new one with seeded defects | Case study in `migration.md` | The original legacy schemas |
 | Infrastructure | | | Terraform for datasets, tables, bucket, IAM, Cloud Run jobs, Scheduler, secrets, monitoring | Never applied; no image is published |
 | CI/CD | Lint, types, tests, scenarios, migration demo, Terraform validate, secret scan, deploy plan | | | Deployment (nothing deploys from this repository) |
@@ -20,7 +20,7 @@
 | `bronze_*` | What each source returned, in an explicit schema: ids as text, dates as `DATE`, money as `DECIMAL`, `_loaded_at` on every row | Collectors: a rolling window is rewritten in one transaction, everything older is kept |
 | `silver_*` | All platforms in one shape: spend in USD, advertiser from the registry, plan line from the campaign name | SQL models: an incremental `MERGE` over a lookback, or a full rebuild into `_stg_<table>` and a swap |
 | `gold_*` | What dashboards read: delivery per plan line and day, pacing, unmapped spend | Full rebuild, staged and swapped |
-| `ops_*` | `ops_run_log`: one row per collector run and per account not plainly written; `ops_build_log`: one row per model build | Appended by the pipeline |
+| `ops_*` | `ops_run_log`: one row per collector run and one per account it tried, with the account's status; `ops_build_log`: one row per model build | Appended by the pipeline |
 
 ### Bronze tables
 
@@ -56,8 +56,11 @@ earliest `window_start` that any run of its source collectors wrote since the mo
 successful build (read from `ops_run_log` and `ops_build_log`). A backfill of last month therefore
 pulls silver back to last month without anyone passing a date. The result is staged, checked and
 merged in one transaction; `WHEN NOT MATCHED BY SOURCE` deletes only rows on or after `since`. With
-no build log or no target table the model is built in full; `adtech build --full-refresh` forces
-that. A test checks that an incremental build equals a full rebuild.
+no build log or no target table the model is built in full, and also when its `config_*` inputs
+(the account registry) changed since the last build: a registry edit rewrites rows of any age,
+which no collector window describes. The build log keeps a fingerprint of those inputs for that.
+`adtech build --full-refresh` forces a full build. A test checks that an incremental build equals
+a full rebuild.
 
 ## A day of runs
 
@@ -84,6 +87,7 @@ days against the synthetic world.
 | A required field or report column is missing, or an unknown field appears in a strict object | `contract` | The account is skipped; an added optional field is loaded and logged as drift |
 | The same key twice with identical values | | One copy is kept; `duplicates_dropped` in the run log |
 | The same key twice with different values | `contract` | The account is skipped |
+| Pages that repeat, or fewer rows than the report's total; a CSV report cut before its totals line or footer | `contract` | The account is skipped: a partial answer would delete the missing campaigns in the window rewrite |
 | A row outside the window being rewritten | `contract` | Refused: it would survive the next delete and double up |
 | An empty answer for dates the table holds rows for | `suspicious_empty` | Held: the rows stay until a run with `--accept-empty <account>` confirms the emptiness |
 | Some accounts fail | | The rest are written. Each skipped account keeps its rows; one ERROR line lists them; each gets a run-log row with its class |
@@ -103,7 +107,7 @@ days against the synthetic world.
 | Publication | `CREATE OR REPLACE` inside a transaction | DDL is not allowed in a transaction on permanent tables; publish with a `WRITE_TRUNCATE` copy job, which is atomic |
 | Money | `DECIMAL(18,6)` | `NUMERIC` (precision 38, scale 9) |
 | Checks | Queries that must return zero rows | `ASSERT` inside the transaction: a failure rolls everything back |
-| Cost guard | none | `maximum_bytes_billed` per query and a required partition filter on large tables |
+| Cost guard | none | A required partition filter on the large tables (in the DDL); `maximum_bytes_billed` per query is for the adapter to set, nothing sets it yet |
 
 [`sql/bigquery/README.md`](../sql/bigquery/README.md) has the statements and the rules the tests
 check on them.

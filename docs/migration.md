@@ -101,9 +101,10 @@ Cut-over: NOT READY
   warning: fx_rates_daily (non-critical): 10 keys missing from the new table
 ```
 
-Each comparison is SQL over the two catalogs, so the same queries run against BigQuery with the
-two projects' tables; [`sql/bigquery/reconcile_pair.sql`](../sql/bigquery/reconcile_pair.sql) is
-that form for one pair. Scenario 8 in `adtech scenarios` and `tests/test_migration.py` check that
+Each comparison is SQL over the two catalogs, so it carries over to BigQuery with the two
+projects' tables. [`sql/bigquery/reconcile_pair.sql`](../sql/bigquery/reconcile_pair.sql) is a
+simplified BigQuery form for one pair: keys, legacy duplicates and measures with an absolute
+tolerance, without the relative tolerance or the daily drift. Scenario 8 in `adtech scenarios` and `tests/test_migration.py` check that
 every seeded defect is found and that the clean copy is ready.
 
 ### Cut-over criteria in the demo

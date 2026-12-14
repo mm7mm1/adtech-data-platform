@@ -8,7 +8,7 @@ synthetic ad-tech world, with no credentials and no network.
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -e '.[dev]'
-adtech demo             # replays 74 days of scheduled runs, one failing account included
+adtech demo             # replays 90 days of scheduled runs, one failing account included
 adtech scenarios        # ten failure scenarios, each checked against its guarantee
 adtech migration-demo   # reconciles a simulated legacy warehouse; exits 3: cut-over not ready
 pytest                  # hermetic: in-memory DuckDB, no network, no credentials

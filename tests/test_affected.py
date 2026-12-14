@@ -13,7 +13,7 @@ COLLECTORS = sorted(u for u in UNITS if u.startswith("collect-"))
         (["adtech/collectors/meta.py"], ["collect-meta"]),
         (["adtech/collectors/tiktok.py", "adtech/collectors/dv360.py"], ["collect-dv360", "collect-tiktok"]),
         (["adtech/transform/sql/gold_pacing.sql"], ["build-models"]),
-        (["adtech/monitoring/health.py"], ["watchdog"]),
+        (["adtech/monitoring/health.py"], ["build-models"]),
         (["README.md", "docs/migration.md"], []),
         # Local demo tooling is imported only inside CLI commands no schedule runs.
         (["adtech/migration/reconcile.py", "adtech/scenarios.py"], []),

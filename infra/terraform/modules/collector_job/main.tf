@@ -16,7 +16,8 @@ resource "google_cloud_run_v2_job" "this" {
 
       containers {
         image = var.image
-        args  = var.collector == "transform" ? [] : ["collect", "--only", var.collector, "--json-logs"]
+        # The default a manual `gcloud run jobs execute` runs; the scheduler overrides it per entry.
+        args = var.collector == "transform" ? ["build", "--json-logs"] : ["collect", "--only", var.collector, "--json-logs"]
 
         resources {
           limits = {

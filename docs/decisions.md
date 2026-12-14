@@ -47,8 +47,8 @@ window, and the dashboards would show zero spend without any alert.
 failed, or when a normal run got no rows from any account. A media plan with any bad row fails
 whole, with every bad row listed.
 
-**Cost.** A genuinely quiet day with no delivery on any account needs a manual run. It has not
-happened.
+**Cost.** A genuinely quiet day with no delivery on any account needs a manual run. In the
+production system that did not happen.
 
 ## 5. Stage, check and swap every model
 
@@ -154,7 +154,8 @@ looks that far back.
 
 **Decision.** An incremental model rebuilds from the earlier of its lookback and the earliest window
 any source collector wrote since its last successful build, read from `ops_run_log` and
-`ops_build_log`. It merges in one transaction with a windowed `NOT MATCHED BY SOURCE` delete.
+`ops_build_log`. It merges in one transaction with a windowed `NOT MATCHED BY SOURCE` delete. A
+change to its `config_*` inputs, fingerprinted in the build log, forces a full rebuild.
 
 **Cost.** The run log becomes part of the build's correctness, not only its observability: a
 lost run-log row means a narrower rebuild. A full refresh is the recovery, and a test checks that
@@ -165,10 +166,12 @@ both produce the same table.
 **Context.** Logs answer "what happened in this run"; they are poor at "which accounts have been
 skipped three days in a row" or "did the 10:30 run happen at all".
 
-**Decision.** Every collector run appends one row for the run and one per account that was not
-plainly written, with class, attempts, rows, dropped duplicates and drift. Every model build
-appends to `ops_build_log`. The watchdog reads both: missed runs, stale accounts, failed builds,
-volume drops. Writing the run log never fails a run.
+**Decision.** Every collector run appends one row for the run and one per account it tried, with
+the account's status (`written`, `skipped`, `held`, `accepted_empty`, `not_written`), class,
+attempts, rows, dropped duplicates and drift. Every model build appends to `ops_build_log`. The
+watchdog reads both: missed runs, stale accounts, failed builds, volume drops. The retry run reads
+it too, so an account that failed before its first row reached the window is still retried.
+Writing the run log never fails a run.
 
 **Cost.** One more table to retain (400 days in the Terraform reference) and a second source of
 truth next to Cloud Logging.

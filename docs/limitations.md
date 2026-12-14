@@ -15,7 +15,10 @@ is a public, synthetic reconstruction and must not touch real APIs or create bil
 - **Raw responses are not archived.** Terraform defines the raw bucket and passes `RAW_BUCKET` to
   the jobs; the collectors do not write to it.
 - **Alerts are not delivered.** `AlertSink` has a log sink and an in-memory sink; delivery to chat or
-  paging is the log-based alert policy in Terraform, which has not been applied.
+  paging is the two alert policies in Terraform, which have not been applied.
+- **The Terraform stack would not work if applied as it is.** Each Cloud Run execution would start on
+  an empty DuckDB file in the container and lose it on exit, so builds would fail and the watchdog
+  would alert daily. The default collector map deploys two of the seven collectors.
 - **No orchestration beyond the schedule.** The build runs at fixed times after the collectors;
   it does not wait for them. A late collector is picked up by the 11:25 build or the next day's.
 
@@ -37,9 +40,19 @@ is a public, synthetic reconstruction and must not touch real APIs or create bil
   run-log row narrows it. A change to a model's SQL or columns needs `--full-refresh`.
 - **The run log is best-effort.** A failure to write it is logged and does not fail the run, so the
   data is never held hostage to the log; the watchdog then may report a missed run that happened.
-- **Unmapped error codes are `unknown`** and not retried until someone maps them.
+- **Unmapped error codes are `unknown`** and not retried until someone maps them. Exceptions of
+  real client libraries (requests, google-api-core) are not mapped either: they would need to be
+  translated into `PlatformError` at the client boundary to be retried.
+- **FX rates have no empty-answer hold.** A provider that answers an already stored day with an
+  older fixing replaces the stored rate.
+- **Bronze schema changes need a manual migration.** A write refuses a table whose columns differ
+  from the code's schema; this branch changed FX and media-plan money from `DOUBLE` to `DECIMAL`, so
+  a warehouse built before it needs `ALTER TABLE` or a rebuild from the APIs.
+- **The retry budget is per call.** A report that polls for long counts as one call; the job timeout
+  is what bounds a whole run.
 - **The empty-answer hold needs a person.** A genuinely paused account alerts until it is accepted
-  and set inactive.
+  and set inactive. After its held dates leave the window the ERROR stops and a `silent_accounts`
+  WARNING remains for two weeks.
 
 ## Not verified
 

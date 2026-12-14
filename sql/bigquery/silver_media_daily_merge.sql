@@ -2,6 +2,8 @@
 -- the model's lookback or the oldest bronze window rewritten since the last build. The constant
 -- filter on date in USING, ON and NOT MATCHED BY SOURCE is what lets BigQuery prune partitions
 -- of both tables; without it, NOT MATCHED BY SOURCE would scan and could delete all history.
+-- The source must carry every platform the target holds: NOT MATCHED BY SOURCE deletes, from
+-- @since on, every target row the source lacks.
 
 BEGIN TRANSACTION;
 
@@ -16,6 +18,17 @@ USING (
         SELECT date, 'meta', account_id, campaign_id, campaign_name, currency,
                impressions, clicks, spend, purchases
         FROM bronze.meta_campaign_daily
+        WHERE date >= @since
+        UNION ALL
+        SELECT date, 'tiktok', account_id, campaign_id, campaign_name, currency,
+               impressions, clicks, spend, conversions
+        FROM bronze.tiktok_campaign_daily
+        WHERE date >= @since
+        UNION ALL
+        -- DV360 has no conversions of its own; the ad server counts them.
+        SELECT date, 'dv360', account_id, insertion_order_id, insertion_order, currency,
+               impressions, clicks, revenue, CAST(NULL AS INT64)
+        FROM bronze.dv360_io_daily
         WHERE date >= @since
     )
     SELECT

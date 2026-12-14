@@ -24,7 +24,9 @@ compared AS (
         tk.n IS NULL AS missing,
         lk.n > 1 AS duplicated_in_legacy,
         lk.n IS NOT NULL AND tk.n IS NOT NULL
-            AND (lk.impressions != tk.impressions OR ABS(CAST(lk.spend AS FLOAT64) - CAST(tk.spend AS FLOAT64)) > 0.01)
+            AND (lk.impressions IS DISTINCT FROM tk.impressions
+                 OR (lk.spend IS NULL) != (tk.spend IS NULL)
+                 OR ABS(CAST(lk.spend AS FLOAT64) - CAST(tk.spend AS FLOAT64)) > 0.01)
             AS differs
     FROM lk FULL OUTER JOIN tk USING (date, account_id, campaign_id)
 )

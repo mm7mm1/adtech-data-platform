@@ -23,17 +23,17 @@ from pathlib import Path
 PACKAGE = Path(__file__).resolve().parent.parent
 ROOT = PACKAGE.parent
 
-# Deployable unit -> its entry module. Collectors run `adtech collect --only <name>`.
+# Deployable unit (a Cloud Run job in infra/terraform) -> its entry modules. Collectors run
+# `adtech collect --only <name>`; the build job also runs the watchdog (`adtech health`).
 UNITS = {
-    "collect-google-ads": "adtech.collectors.google_ads",
-    "collect-meta": "adtech.collectors.meta",
-    "collect-tiktok": "adtech.collectors.tiktok",
-    "collect-dv360": "adtech.collectors.dv360",
-    "collect-cm360": "adtech.collectors.cm360",
-    "collect-fx-rates": "adtech.collectors.fx",
-    "collect-media-plan": "adtech.collectors.media_plan",
-    "build-models": "adtech.transform.runner",
-    "watchdog": "adtech.monitoring.health",
+    "collect-google-ads": ("adtech.collectors.google_ads",),
+    "collect-meta": ("adtech.collectors.meta",),
+    "collect-tiktok": ("adtech.collectors.tiktok",),
+    "collect-dv360": ("adtech.collectors.dv360",),
+    "collect-cm360": ("adtech.collectors.cm360",),
+    "collect-fx-rates": ("adtech.collectors.fx",),
+    "collect-media-plan": ("adtech.collectors.media_plan",),
+    "build-models": ("adtech.transform.runner", "adtech.monitoring.health"),
 }
 SHARED_ENTRY = ("adtech.cli", "adtech.pipeline")
 # Files outside Python that ship with a unit.
@@ -73,10 +73,10 @@ def import_graph() -> dict[str, set[str]]:
 
 
 def closure(graph: dict[str, set[str]], unit: str) -> set[str]:
-    others = {entry for name, entry in UNITS.items() if name != unit}
+    others = {entry for name, entries in UNITS.items() if name != unit for entry in entries}
     pruned = {m: deps - others for m, deps in graph.items() if m not in others}
     seen: set[str] = set()
-    todo = [UNITS[unit], *SHARED_ENTRY]
+    todo = [*UNITS[unit], *SHARED_ENTRY]
     while todo:
         module = todo.pop()
         if module in seen or module not in pruned:

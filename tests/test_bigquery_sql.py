@@ -33,20 +33,37 @@ def partitioned_tables() -> dict[str, str]:
     return found
 
 
-def constant_filter(node: exp.Expression | None, column: str) -> bool:
-    """Whether `node` compares `column` with constants or parameters only: what BigQuery can prune on.
+def conjuncts(node: exp.Expression) -> list[exp.Expression]:
+    """The terms of a top-level AND chain. A term under OR, or inside a subquery, cannot prune."""
+    if isinstance(node, exp.Paren):
+        return conjuncts(node.this)
+    if isinstance(node, exp.And):
+        return conjuncts(node.left) + conjuncts(node.right)
+    return [node]
 
-    `t.date = s.date` does not count; `t.date >= @since` and `date BETWEEN @start AND @end` do.
+
+def constant_filter(node: exp.Expression | None, column: str, qualifier: str = "") -> bool:
+    """Whether a top-level term of `node` compares `column` with constants or parameters only.
+
+    That is what BigQuery can prune on: `t.date = s.date` does not count, nor does a filter under
+    OR or in a subquery; `t.date >= @since` and `date BETWEEN @start AND @end` do. With a
+    `qualifier` (the MERGE target's alias) the column must carry it, so a filter on the source
+    side (`s.date >= @since`) does not pass for the target.
     """
     if node is None:
         return False
-    for cmp in node.find_all(exp.EQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Between):
-        sides = [cmp.this, *(cmp.args[k] for k in ("low", "high") if k in cmp.args)]
-        if not isinstance(cmp, exp.Between):
+    if isinstance(node, exp.Where):
+        node = node.this
+    for cmp in conjuncts(node):
+        if isinstance(cmp, exp.Between):
+            sides = [cmp.this, cmp.args["low"], cmp.args["high"]]
+        elif isinstance(cmp, (exp.EQ, exp.GT, exp.GTE, exp.LT, exp.LTE)):
             sides = [cmp.this, cmp.expression]
-        columns = [s for s in sides if isinstance(s, exp.Column) and s.name == column]
-        others = [s for s in sides if s not in columns]
-        if columns and others and not any(o.find(exp.Column) for o in others):
+        else:
+            continue
+        columns = [x for x in sides if isinstance(x, exp.Column) and x.name == column and x.table == qualifier]
+        others = [x for x in sides if x not in columns]
+        if columns and others and not any(o.find(exp.Column, exp.Select) for o in others):
             return True
     return False
 
@@ -64,6 +81,12 @@ def mutation_violations(stmts: list[exp.Expression], partitioned: dict[str, str]
     """Mutations of a partitioned table that do not filter its partitioning column."""
     found = []
     for stmt in stmts:
+        if isinstance(stmt, exp.Command) and any(
+            word in stmt.sql("bigquery").upper() for word in ("DELETE", "UPDATE", "MERGE", "INSERT")
+        ):
+            # sqlglot leaves IF/BEGIN blocks unparsed: a mutation inside one cannot be checked.
+            found.append(f"unparsed statement with a mutation: {stmt.sql('bigquery')[:60]}")
+            continue
         if not isinstance(stmt, (exp.Delete, exp.Update, exp.Merge)):
             continue
         table = stmt.this if isinstance(stmt.this, exp.Table) else stmt.this.find(exp.Table)
@@ -71,10 +94,11 @@ def mutation_violations(stmts: list[exp.Expression], partitioned: dict[str, str]
         if column is None:
             continue
         if isinstance(stmt, exp.Merge):
-            if not constant_filter(stmt.args.get("on"), column):
+            alias = stmt.this.alias
+            if not constant_filter(stmt.args.get("on"), column, alias):
                 found.append(f"MERGE into {table.name}: ON lacks a constant {column} filter")
             for when in stmt.args["whens"].expressions:
-                if when.args.get("source") and not constant_filter(when.args.get("condition"), column):
+                if when.args.get("source") and not constant_filter(when.args.get("condition"), column, alias):
                     found.append(f"MERGE into {table.name}: NOT MATCHED BY SOURCE without {column} deletes history")
         elif not constant_filter(stmt.args.get("where"), column):
             found.append(f"{type(stmt).__name__} on {table.name} without {column}")
@@ -98,6 +122,25 @@ def test_the_rule_catches_an_unfiltered_mutation():
         read="bigquery",
     )
     assert len(mutation_violations([s for s in bad if s], partitioned_tables())) == 3
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # The filter is on the source side only.
+        "MERGE silver.media_daily AS t USING s ON s.date >= @since AND t.date = s.date "
+        "WHEN NOT MATCHED BY SOURCE AND t.date >= @since THEN DELETE",
+        # Under OR the filter does not prune.
+        "DELETE FROM bronze.meta_campaign_daily WHERE account_id = 'x' OR date >= @start",
+        # Inside a subquery it does not either.
+        "DELETE FROM bronze.meta_campaign_daily WHERE account_id IN (SELECT account_id FROM x WHERE date >= @start)",
+        # A mutation sqlglot cannot parse cannot be checked.
+        "IF TRUE THEN DELETE FROM bronze.meta_campaign_daily WHERE TRUE; END IF",
+    ],
+)
+def test_the_rule_does_not_accept_a_filter_that_cannot_prune(sql):
+    stmts = [s for s in sqlglot.parse(sql, read="bigquery") if s]
+    assert mutation_violations(stmts, partitioned_tables())
 
 
 @pytest.mark.parametrize("path", FILES, ids=lambda p: p.name)

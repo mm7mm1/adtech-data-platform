@@ -78,6 +78,44 @@ resource "google_monitoring_alert_policy" "pipeline_errors" {
   depends_on = [google_project_service.apis]
 }
 
+# The log alert sees only lines the pipeline wrote. A crash before logging starts, an
+# out-of-memory kill, a timeout or an image that does not start writes none of them, and a
+# broken image would silence the watchdog too. Cloud Run's own count of failed executions
+# fires in all of those cases.
+resource "google_monitoring_alert_policy" "failed_executions" {
+  display_name = "adtech: Cloud Run job execution failed"
+  combiner     = "OR"
+
+  conditions {
+    display_name = "a job execution ended as failed"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_job\" AND metric.type = \"run.googleapis.com/job/completed_execution_count\" AND metric.labels.result = \"failed\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0
+      duration        = "0s"
+      aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_DELTA"
+        cross_series_reducer = "REDUCE_SUM"
+        group_by_fields      = ["resource.label.job_name"]
+      }
+    }
+  }
+
+  alert_strategy {
+    auto_close = "86400s"
+  }
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Failed deployment and freshness runbooks: docs/operations.md in the adtech-data-platform repository."
+  }
+
+  notification_channels = [for c in google_monitoring_notification_channel.email : c.id]
+
+  depends_on = [google_project_service.apis]
+}
+
 # Cost guard rail. Needs Billing Account Administrator or Costs Manager on the billing account.
 data "google_project" "this" {
   project_id = var.project_id

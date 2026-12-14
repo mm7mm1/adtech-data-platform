@@ -10,6 +10,7 @@ leaves the previous data in place; nothing is "loaded with a warning".
 | Required fields present; unknown fields in strict objects | `collectors/contract.py` `Contract`, one per API | Account skipped as `contract`; an added optional field is loaded and logged as drift |
 | Required report columns present (DV360, CM360) | `check_header` | Account skipped as `contract`; extra columns logged as drift |
 | Pagination ends | `PageGuard`: a repeated cursor or more than 1,000 pages | Account skipped as `contract` |
+| The whole report arrived | TikTok: no page repeats an earlier one and the rows match the report's total; CM360: the `Grand Total:` line is present; DV360: the footer is present and no row is short | Account skipped as `contract` |
 | No key twice | `AccountCollector` dedupe on the natural key | Exact copies dropped and counted; different copies: account skipped as `contract` |
 | Every row inside the window being rewritten | `check_window` | Account skipped as `contract` |
 | Not empty over existing rows | `check_window` against `Warehouse.key_dates` | Account held as `suspicious_empty` until an operator accepts it |
@@ -34,9 +35,10 @@ The list of models with their keys and checks is in [architecture.md](architectu
 | Alert | Severity | Rule |
 |---|---|---|
 | `freshness` | ERROR | A bronze table's newest data date is more than 1 day behind (FX: 3, because there is no weekend fixing) |
-| `stale_accounts` | ERROR | An active account was not rewritten today, after the retry run |
+| `stale_accounts` | ERROR | An active account was not rewritten today, after the retry run: its window rows are older than today, or the run log's latest outcome for it today is skipped or held |
 | `missed_run` | ERROR | A scheduled run (12 a day: 7 normal, 5 retry) has no run-log row, counted from the first day the log has |
 | `build_failed` | ERROR | A model's latest build failed |
+| `silent_accounts` | WARNING | An active account has rows in the 14 days before its window and none in it: an empty answer that outlived the hold, or a paused account |
 | `volume` | WARNING | Yesterday's rows are below half the median of the 14 days before |
 
 Freshness is measured on the data date, not the load time: a table loaded every day with the same
@@ -50,7 +52,7 @@ Counts per date, duplicate keys, missing and extra keys, per-key measures with t
 ## Summaries
 
 ```bash
-adtech status --db adtech.duckdb          # today's run log: runs, and accounts not plainly written
+adtech status --db adtech.duckdb          # today's run log: runs, and accounts not written
 adtech status --db adtech.duckdb --all    # every account, including the written ones
 adtech report --db adtech.duckdb          # pacing and unmapped spend by reason
 adtech freshness --db adtech.duckdb       # bronze tables behind their allowed lag

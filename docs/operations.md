@@ -11,9 +11,9 @@ against a live project.
 |---|---|---|
 | Run id | Every log line and run-log row | `20261115T0700-normal-3fa9c1`: start, mode, random suffix |
 | Structured log | stdout as JSON with `--json-logs` | `severity`, `message`, `logging.googleapis.com/labels` {`run_id`, `collector`}, and `account_id`, `failure_class`, `event`, `attempt`, `model` when set. Cloud Logging turns the labels into entry labels and the rest into `jsonPayload` |
-| Run log | `ops_run_log` | One row per collector run (`succeeded`, `partial`, `noop`, `failed`) and one per account that was not plainly written (`skipped`, `held`, `accepted_empty`), with class, attempts, rows, dropped duplicates, drift, window |
+| Run log | `ops_run_log` | One row per collector run (`succeeded`, `partial`, `noop`, `failed`) and one per account it tried (`written`, `skipped`, `held`, `accepted_empty`, or `not_written` when the run failed as a whole), with class, attempts, rows, dropped duplicates, drift, window |
 | Build log | `ops_build_log` | One row per model build: `built` or `failed`, rows, the failure reason |
-| Alerts | `AlertSink` (`monitoring/health.py`) | `freshness`, `stale_accounts`, `missed_run`, `build_failed` (ERROR), `volume` (WARNING). `LogSink` writes each as an ERROR or WARNING line with `event=alert`; in GCP the log-based alert policy in `infra/terraform/monitoring.tf` turns ERROR lines from the jobs into notifications |
+| Alerts | `AlertSink` (`monitoring/health.py`) | `freshness`, `stale_accounts`, `missed_run`, `build_failed` (ERROR), `silent_accounts`, `volume` (WARNING). `LogSink` writes each as an ERROR or WARNING line with `event=alert`; in GCP the log-based alert policy in `infra/terraform/monitoring.tf` turns ERROR lines from the jobs into notifications, and a second policy fires on any failed Cloud Run execution, which covers crashes that log nothing |
 | Retries | Log lines with `event=retry` | `meta 9266... failed (2, transient), retrying in 3.4 s (attempt 2 of 3)`; the run log keeps the attempt count |
 | Cost | `sql/bigquery/monitoring/cost_by_step.sql` | Bytes billed and list-price cost per pipeline step from `INFORMATION_SCHEMA.JOBS`, by job label |
 
@@ -171,8 +171,9 @@ not start a job. Reproduced by scenario 10.
 
 ## Failed deployment
 
-**Signal.** CI is red, or after a deploy a job fails on every account (often `unknown` or a Python
-traceback), or a model fails its checks. Reproduced in its data effect by scenario 9: a write that
+**Signal.** CI is red, or after a deploy the "Cloud Run job execution failed" alert fires (a crash,
+an out-of-memory kill or a timeout writes no pipeline log line), or a job fails on every account
+(often `unknown` or a Python traceback), or a model fails its checks. Reproduced in its data effect by scenario 9: a write that
 crashes midway rolls back, and the rerun ends where a clean run ends.
 
 1. Nothing is half-written: every bronze write and every model publication is one transaction.

@@ -1,6 +1,8 @@
 locals {
   protected = var.environment == "prod"
   layers    = ["config", "bronze", "silver", "gold", "ops"]
+  # Run on the real date in the scheduler's time zone; without it the CLI uses the demo calendar.
+  clock_env = { ADTECH_CLOCK = "system", TZ = var.time_zone }
 
   # The scheduler starts every collector at 07:00 and its retry run at 10:30 (adtech/context.py).
   schedules = {
@@ -19,6 +21,7 @@ resource "google_project_service" "apis" {
     "logging.googleapis.com",
     "iam.googleapis.com",
     "storage.googleapis.com",
+    "billingbudgets.googleapis.com",
   ])
   service = each.value
   # Turning an API off on destroy could break other things in a shared project.
@@ -42,9 +45,9 @@ module "collector" {
   schedules             = local.schedules
   time_zone             = var.time_zone
   deletion_protection   = local.protected
-  env = {
+  env = merge(local.clock_env, {
     RAW_BUCKET = google_storage_bucket.raw.name
-  }
+  })
 
   depends_on = [google_project_service.apis, google_secret_manager_secret_iam_member.collector]
 }
@@ -64,6 +67,7 @@ module "transform" {
   max_retries           = 0
   time_zone             = var.time_zone
   deletion_protection   = local.protected
+  env                   = local.clock_env
   schedules = {
     morning = { cron = "25 8 * * *", args = ["build"] }
     retry   = { cron = "25 11 * * *", args = ["build"] }

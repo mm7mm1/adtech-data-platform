@@ -1,6 +1,6 @@
 -- Freshness and volume from partition metadata (monitoring/health.py locally). INFORMATION_SCHEMA
--- .PARTITIONS answers without reading the tables, so the watchdog costs next to nothing however
--- large bronze grows. Partitions are named YYYYMMDD; @today DATE.
+-- .PARTITIONS answers from metadata instead of reading the tables, so what the query reads does
+-- not grow with bronze (not measured here). Partitions are named YYYYMMDD; @today DATE.
 SELECT
     table_name,
     MAX(IF(total_rows > 0, PARSE_DATE('%Y%m%d', partition_id), NULL)) AS last_data_date,

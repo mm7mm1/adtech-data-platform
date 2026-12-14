@@ -1,5 +1,5 @@
--- Representative tables. Terraform (infra/terraform/bigquery.tf) creates the same ones; this file
--- is the reviewable SQL form. The other bronze tables follow google_ads and meta.
+-- Representative tables. Terraform (infra/terraform/bigquery.tf) creates two of them
+-- (bronze.meta_campaign_daily, ops.run_log); this file is the reviewable SQL form of all. The other bronze tables follow google_ads and meta.
 
 CREATE TABLE IF NOT EXISTS config.platform_accounts (
     platform STRING NOT NULL,

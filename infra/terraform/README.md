@@ -4,6 +4,13 @@ A minimal, validated description of how this platform maps onto Google Cloud.
 It has **not been applied**: no resource in this directory has been created by
 this repository, and the costs below are list-price arithmetic, not a bill.
 
+**Do not apply it as it is.** The image runs the local pipeline: every Cloud
+Run execution would start on an empty DuckDB file inside the container, call
+the synthetic APIs, and lose what it wrote when it exits. The builds would fail
+for lack of bronze data and the watchdog would raise freshness and missed-run
+alerts every day. It describes the target shape (identities, grants, schedules,
+alerting) until a BigQuery warehouse adapter and real API clients exist.
+
 ## What it describes
 
 | File | Resources |
@@ -13,7 +20,7 @@ this repository, and the costs below are list-price arithmetic, not a bill.
 | `secrets.tf` | Secret Manager containers only; versions (the tokens) are added outside Terraform so they never enter state |
 | `iam.tf` | Three service accounts and their grants (below) |
 | `main.tf`, `modules/collector_job` | One Cloud Run job per collector plus `build-models`; Cloud Scheduler entries that start them with argument overrides |
-| `monitoring.tf` | A log-based metric and alert policy on ERROR entries from the jobs, an optional email channel and an optional billing budget |
+| `monitoring.tf` | A log-based metric and alert policy on the pipeline's ERROR events, an alert on failed Cloud Run executions (crashes, OOM kills and timeouts write no pipeline log line), an optional email channel and an optional billing budget |
 
 Schedules follow `adtech/context.py` and `adtech/pipeline.py`: collectors at
 07:00 and their retry run at 10:30, the build at 08:25 and 11:25, the watchdog
@@ -27,7 +34,7 @@ Schedules follow `adtech/context.py` and `adtech/pipeline.py`: collectors at
 | | `roles/bigquery.dataViewer` | `config` dataset |
 | | `roles/bigquery.jobUser` | project (needed to run any query) |
 | | `roles/secretmanager.secretAccessor` | each secret it uses, not the project |
-| | `roles/storage.objectUser` | the raw bucket |
+| | `roles/storage.objectCreator` | the raw bucket: write once, no overwrite or delete |
 | `adtech-transform` | `roles/bigquery.dataViewer` | `config`, `bronze` |
 | | `roles/bigquery.dataEditor` | `silver`, `gold`, `ops` |
 | | `roles/bigquery.jobUser` | project |
@@ -73,10 +80,12 @@ Not run by this repository. In order:
 ## What the image does today
 
 The image runs the CLI in this repository: synthetic APIs and a local DuckDB
-file. There is no BigQuery warehouse adapter and no real API client, so an
-applied stack would exercise scheduling, IAM, secrets, logging and alerting,
-not production ingestion. `sql/bigquery/` holds the BigQuery statements the
-adapter would run.
+file that does not outlive an execution. The collectors do not read
+`META_ACCESS_TOKEN` or `RAW_BUCKET`, and nothing queries BigQuery, so the
+BigQuery grants and the secret are unused. The jobs set `ADTECH_CLOCK=system`
+and `TZ`, so they run for the real date. The default `collectors` map deploys
+two collectors, while the watchdog expects all seven and their retry runs
+(12 a day). `sql/bigquery/` holds the statements a BigQuery adapter would run.
 
 ## Estimated monthly cost of the dev stack
 
@@ -91,15 +100,12 @@ tiers are per billing account or project as Google defines them.
 | Secret Manager | 1-2 active versions, a few hundred accesses (6 versions and 10,000 accesses free) | $0 |
 | Cloud Storage | raw files deleted after 30 days, well under 1 GiB at about $0.020 per GiB-month | under $0.05 |
 | Cloud Logging | well under the 50 GiB per project free ingestion | $0 |
-| Cloud Monitoring | one log-based alert policy; alerting pricing was not verified for this estimate | not estimated |
-
-For scale only: the production warehouse held about 590 GiB. At the active
-logical storage list price (about $0.023 per GiB-month) that is roughly $13.6
-a month, or about $9.4 at the long-term price ($0.016); this is arithmetic on a
-public price list, not a figure from the original system's bills.
+| Cloud Monitoring | two alert policies and one log-based metric; alerting pricing was not verified for this estimate | not estimated |
 
 `monthly_budget_usd` (default 50) creates a billing budget with 50/90/100%
-threshold emails when `billing_account` is set.
+threshold emails when `billing_account` is set. The Billing Budgets API is
+enabled by `main.tf`; when Terraform runs with user credentials, the provider
+needs `user_project_override = true` and a `billing_project`.
 
 ## Cleanup
 

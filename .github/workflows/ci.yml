@@ -11,7 +11,13 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push to a pull request supersedes the older run; runs on main always finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    # pipefail: a failing command before `| tee` must still fail the step.
+    shell: bash -euo pipefail {0}
 
 # Actions are pinned to commit SHAs: a moved tag cannot change what runs here.
 jobs:
@@ -68,9 +74,8 @@ jobs:
       - name: Migration demo, seeded defects must block the cut-over
         # Exit code 3 means "not ready"; anything else (0 or a crash) fails the job.
         run: |
-          set +e
-          adtech migration-demo --db "$RUNNER_TEMP/defects.duckdb" --report "$RUNNER_TEMP/report.json"
-          code=$?
+          code=0
+          adtech migration-demo --db "$RUNNER_TEMP/defects.duckdb" --report "$RUNNER_TEMP/report.json" || code=$?
           test "$code" -eq 3
 
   privacy-toolkit:

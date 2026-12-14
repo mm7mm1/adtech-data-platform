@@ -1,5 +1,6 @@
 # Three identities, each with the least it needs. No service account keys are created: jobs run
-# as their service account, and CI deploys through Workload Identity Federation (docs/infrastructure.md).
+# as their service account. Nothing here deploys from CI; a deploy pipeline would authenticate
+# through Workload Identity Federation rather than a key.
 
 resource "google_service_account" "collector" {
   account_id   = "adtech-collector"
@@ -56,9 +57,11 @@ resource "google_secret_manager_secret_iam_member" "collector" {
   member    = "serviceAccount:${google_service_account.collector.email}"
 }
 
+# Raw responses are meant to be written once under a run-specific name (the collectors do not
+# archive them yet): create is enough, and a collector cannot overwrite or delete an archived file.
 resource "google_storage_bucket_iam_member" "collector_raw" {
   bucket = google_storage_bucket.raw.name
-  role   = "roles/storage.objectUser"
+  role   = "roles/storage.objectCreator"
   member = "serviceAccount:${google_service_account.collector.email}"
 }
 

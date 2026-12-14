@@ -1,5 +1,7 @@
 from datetime import date, datetime
 
+import pytest
+
 from adtech.cli import main
 from adtech.monitoring.freshness import FreshnessCheck, lagging_tables
 from adtech.pipeline import simulate
@@ -70,3 +72,20 @@ def test_a_clean_day_raises_no_alert(wh, world):
 
     simulate(wh, world, today=TODAY, days=10, with_incident=False)
     assert health_check(wh, TODAY) == []
+
+
+@pytest.mark.parametrize("variable", ["CLOUD_RUN_JOB", "K_SERVICE"])
+@pytest.mark.parametrize("command", ["collect", "build", "health", "demo"])
+def test_duckdb_is_refused_on_cloud_run(tmp_path, monkeypatch, capsys, variable, command):
+    # A DuckDB file on Cloud Run lives in the execution's memory and is gone when the job ends.
+    monkeypatch.setenv(variable, "adtech-collect-meta")
+    monkeypatch.delenv("ADTECH_WAREHOUSE", raising=False)
+    db = tmp_path / "ephemeral.duckdb"
+    assert main([command, "--db", str(db)]) == 2
+    assert not db.exists()
+    assert f"{variable} is set: this is Cloud Run" in capsys.readouterr().out
+
+
+def test_init_warehouse_is_for_bigquery_only(tmp_path, monkeypatch):
+    monkeypatch.delenv("ADTECH_WAREHOUSE", raising=False)
+    assert main(["init-warehouse", "--db", str(tmp_path / "x.duckdb")]) == 2

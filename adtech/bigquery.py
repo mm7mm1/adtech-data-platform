@@ -2,10 +2,11 @@
 
 Each operation maps onto the statements in sql/bigquery/:
 
-- `replace_window` / `replace_table`: a load job writes the rows to `ops.load_<table>`
-  (WRITE_TRUNCATE), then one script checks the load table and, between BEGIN TRANSACTION and
-  COMMIT TRANSACTION, deletes the window for the refetched accounts (the whole table for a
-  snapshot) and inserts from the load table (bronze_replace_window.sql).
+- `replace_window` / `replace_table`: a load job writes the rows to a load table of this write
+  alone, `ops.load_<table>_<token>` (WRITE_TRUNCATE, expiring after a day), then one script checks
+  the load table and, between BEGIN TRANSACTION and COMMIT TRANSACTION, deletes the window for the
+  refetched accounts (the whole table for a snapshot) and inserts from the load table
+  (bronze_replace_window.sql).
 - `append` (the run log, the build log): one load job with WRITE_APPEND.
 - `swap` (full models): a copy job with WRITE_TRUNCATE, then the staging table is dropped
   (publish_gold_pacing.sql).
@@ -21,6 +22,18 @@ sql/bigquery/monitoring/cost_by_step.sql groups by. Errors of the client library
 into `PlatformError("bigquery", ...)` with a failure class at this boundary, so the run log, the
 alerts and `call_with_retries` treat a warehouse failure like a platform failure.
 
+Retries. A job that can run twice with the same result (a read, `CREATE OR REPLACE`, a load or
+copy with WRITE_TRUNCATE, the window script, whose load table belongs to this write) is retried on
+any transient error. A job that would write twice if its first run had committed unseen (an
+append, the script of `transaction()`, DML through `execute`) is retried only when BigQuery
+refused it: a rate limit, or the abort of a transaction that lost to a concurrent update of the
+same table. Both leave the table as it was, so the retry cannot double a write. When the retries
+run out the error goes up and the run fails; the table holds what it held before.
+
+Datasets are named `<dataset_prefix><layer>`; a prefix lets an isolated dev or test copy live in
+the same project. They are created by Terraform (or `adtech init-warehouse` in a dev project) and
+checked, existence and location, before a command writes.
+
 Nothing here has run against BigQuery: the tests replace the client and check the SQL and the job
 configurations it receives.
 """
@@ -31,13 +44,16 @@ import io
 import json
 import logging
 import math
+import random
 import re
-from collections.abc import Iterator, Mapping, Sequence
+import time
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Any, NoReturn
+from typing import Any, NoReturn, TypeVar
 
 import requests
 import sqlglot
@@ -49,10 +65,11 @@ from sqlglot.dialects.duckdb import DuckDB
 from sqlglot.errors import ErrorLevel
 from sqlglot.tokens import TokenType
 
-from adtech.errors import FailureClass, PlatformError
-from adtech.warehouse import LOADED_AT, BaseWarehouse, Schema, SchemaMismatch, Window
+from adtech.errors import FailureClass, PlatformError, RetryPolicy, call_with_retries, classify, is_transient
+from adtech.warehouse import LOADED_AT, BaseWarehouse, Schema, Window, added_columns
 
 log = logging.getLogger(__name__)
+T = TypeVar("T")
 
 PLATFORM = "bigquery"
 # One dataset per layer, so IAM is granted per layer (infra/terraform/iam.tf).
@@ -64,6 +81,11 @@ DEFAULT_TIMEOUT = 600.0
 # Log tables are partitioned by their own day column; every other table with a `date` column by `date`.
 PARTITION_COLUMNS = {"ops_run_log": "run_date", "ops_build_log": "as_of"}
 EARLIEST_DATE = "DATE '0001-01-01'"
+# Short waits: the client library already retries API calls; these cover a job that failed.
+DEFAULT_RETRY = RetryPolicy(attempts=4, base_delay=2.0, multiplier=3.0, max_delay=30.0, budget=120.0)
+# A load table left by a run that died before its cleanup goes away by itself.
+LOAD_TABLE_TTL = timedelta(days=1)
+DATASET_PREFIX = re.compile(r"[A-Za-z0-9_]*")
 
 QueryParameter = bigquery.ScalarQueryParameter | bigquery.ArrayQueryParameter
 
@@ -137,7 +159,7 @@ class Statement:
 _DML = (exp.Insert, exp.Update, exp.Delete, exp.Merge)
 
 
-def translate(sql: str, project: str, *, prefix: str = "p") -> Statement:
+def translate(sql: str, project: str, *, prefix: str = "p", dataset_prefix: str = "") -> Statement:
     """The pipeline's DuckDB SQL as GoogleSQL, with tables qualified and `?` as `@<prefix><n>`.
 
     A construct sqlglot cannot translate raises instead of producing SQL BigQuery would read
@@ -154,7 +176,7 @@ def translate(sql: str, project: str, *, prefix: str = "p") -> Statement:
             continue
         dataset, name = split_name(table.name)
         table.set("this", exp.to_identifier(name))
-        table.set("db", exp.to_identifier(dataset))
+        table.set("db", exp.to_identifier(dataset_prefix + dataset))
         table.set("catalog", exp.to_identifier(project, quoted=True))
 
     count = 0
@@ -291,6 +313,13 @@ def _api_failure(exc: api_exceptions.GoogleAPICallError, reasons: set[str | None
     return FailureClass.UNKNOWN
 
 
+def is_refusal(exc: BaseException) -> bool:
+    """BigQuery refused the job and changed nothing: a rate limit, or a transaction aborted by a concurrent update."""
+    if not isinstance(exc, PlatformError):
+        return False
+    return classify(exc) is FailureClass.RATE_LIMIT or "concurrent update" in str(exc).lower()
+
+
 def raise_translated(exc: BaseException, action: str) -> NoReturn:
     translated = to_platform_error(exc, action)
     if translated is None:
@@ -322,14 +351,24 @@ class BigQueryWarehouse(BaseWarehouse):
         maximum_bytes_billed: int = DEFAULT_MAX_BYTES_BILLED,
         labels: Mapping[str, str] | None = None,
         timeout: float = DEFAULT_TIMEOUT,
+        dataset_prefix: str = "",
+        retry_policy: RetryPolicy = DEFAULT_RETRY,
+        sleep: Callable[[float], None] = time.sleep,
+        rng: random.Random | None = None,
     ):
         super().__init__()
+        if not DATASET_PREFIX.fullmatch(dataset_prefix):
+            raise ValueError(f"dataset prefix {dataset_prefix!r}: only letters, digits and underscores")
         self.project = project
         self.location = location
         self.maximum_bytes_billed = maximum_bytes_billed
         self.timeout = timeout
         self.labels = dict(labels or {})
-        self.path = f"bigquery://{project}"
+        self.dataset_prefix = dataset_prefix
+        self.retry_policy = retry_policy
+        self._sleep = sleep
+        self._rng = rng or random.Random()
+        self.path = f"bigquery://{project}/{dataset_prefix}*"
         if client is None:
             with boundary("connect"):
                 client = bigquery.Client(project=project, location=location)
@@ -343,23 +382,91 @@ class BigQueryWarehouse(BaseWarehouse):
 
     # -- names ---------------------------------------------------------------
 
+    def dataset(self, layer: str) -> str:
+        return f"{self.dataset_prefix}{layer}"
+
+    def dataset_ref(self, layer: str) -> bigquery.DatasetReference:
+        return bigquery.DatasetReference(self.project, self.dataset(layer))
+
     def ref(self, local: str) -> bigquery.TableReference:
-        dataset, table = split_name(local)
-        return bigquery.TableReference(bigquery.DatasetReference(self.project, dataset), table)
+        layer, table = split_name(local)
+        return bigquery.TableReference(self.dataset_ref(layer), table)
 
     def sql_name(self, local: str) -> str:
-        dataset, table = split_name(local)
-        return f"`{self.project}`.{dataset}.{table}"
+        layer, table = split_name(local)
+        return f"`{self.project}`.{self.dataset(layer)}.{table}"
 
     def _load_name(self, local: str) -> str:
-        return f"ops_{LOAD_PREFIX}{local}"
+        # One load table per write: two writers of one table never read each other's rows.
+        return f"ops_{LOAD_PREFIX}{local}_{uuid.uuid4().hex[:12]}"
+
+    # -- datasets ------------------------------------------------------------
+
+    def create_datasets(self, layers: Sequence[str] = LAYERS) -> list[str]:
+        """Create the missing layer datasets in `location` (a dev project; Terraform owns the deployed ones)."""
+        created = []
+        for layer in layers:
+            dataset = bigquery.Dataset(self.dataset_ref(layer))
+            dataset.location = self.location
+            with boundary(f"create dataset {self.dataset(layer)}"):
+                self.client.create_dataset(dataset, exists_ok=True)
+            created.append(self.dataset(layer))
+        return created
+
+    def check_datasets(self, layers: Sequence[str] = LAYERS) -> None:
+        """Fail before any write if a dataset is missing or lives in another location than the jobs."""
+        for layer in layers:
+            name = self.dataset(layer)
+            try:
+                found = self.client.get_dataset(self.dataset_ref(layer))
+            except api_exceptions.NotFound:
+                raise PlatformError(
+                    PLATFORM,
+                    "dataset",
+                    f"dataset {self.project}.{name} does not exist: Terraform creates it "
+                    "(adtech init-warehouse in a dev project)",
+                    kind=FailureClass.CONFIG,
+                ) from None
+            except Exception as exc:
+                raise_translated(exc, f"get dataset {name}")
+            if (found.location or "").lower() != self.location.lower():
+                raise PlatformError(
+                    PLATFORM,
+                    "dataset",
+                    f"dataset {self.project}.{name} is in {found.location}, the jobs run in {self.location}",
+                    kind=FailureClass.CONFIG,
+                )
 
     # -- jobs ----------------------------------------------------------------
 
     def _job_labels(self) -> dict[str, str]:
         return {_label(key): _label(value) for key, value in self.labels.items()}
 
-    def _run(self, sql: str, parameters: Sequence[QueryParameter] = ()) -> list[dict[str, Any]]:
+    def _retrying(self, call: Callable[[], T], label: str, retryable: Callable[[BaseException], bool] | None) -> T:
+        if retryable is None:
+            return call()
+        return call_with_retries(
+            call, policy=self.retry_policy, retryable=retryable, sleep=self._sleep, rng=self._rng, label=label
+        )
+
+    def _wait(self, job: Any) -> Any:
+        try:
+            return job.result(timeout=self.timeout)
+        except TimeoutError:
+            # The job runs on after the client stops waiting; cancel it so a retry does not race it.
+            try:
+                job.cancel()
+            except Exception as exc:  # the timeout is the error to report
+                log.warning("could not cancel job %s: %s", getattr(job, "job_id", "?"), exc)
+            raise
+
+    def _run(
+        self,
+        sql: str,
+        parameters: Sequence[QueryParameter] = (),
+        *,
+        retry: Callable[[BaseException], bool] | None = is_transient,
+    ) -> list[dict[str, Any]]:
         config = bigquery.QueryJobConfig(
             query_parameters=list(parameters),
             maximum_bytes_billed=self.maximum_bytes_billed,
@@ -367,10 +474,14 @@ class BigQueryWarehouse(BaseWarehouse):
             use_legacy_sql=False,
         )
         log.debug("bigquery query: %s", sql)
-        with boundary("query"):
-            job = self.client.query(sql, job_config=config, location=self.location)
-            result = job.result(timeout=self.timeout)
-            return [{key: _from_bigquery(value) for key, value in row.items()} for row in result]
+
+        def attempt() -> list[dict[str, Any]]:
+            with boundary("query"):
+                job = self.client.query(sql, job_config=config, location=self.location)
+                result = self._wait(job)
+                return [{key: _from_bigquery(value) for key, value in row.items()} for row in result]
+
+        return self._retrying(attempt, "bigquery query", retry)
 
     def _load(
         self,
@@ -380,8 +491,9 @@ class BigQueryWarehouse(BaseWarehouse):
         *,
         write_disposition: str,
         create_disposition: str,
+        retry: Callable[[BaseException], bool] | None,
     ) -> None:
-        payload = "".join(json.dumps({c: _json_value(row[c]) for c in schema}) + "\n" for row in rows)
+        payload = "".join(json.dumps({c: _json_value(row[c]) for c in schema}) + "\n" for row in rows).encode()
         config = bigquery.LoadJobConfig(
             schema=[bigquery.SchemaField(column, bigquery_type(kind)) for column, kind in schema.items()],
             source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
@@ -389,11 +501,25 @@ class BigQueryWarehouse(BaseWarehouse):
             create_disposition=create_disposition,
             labels=self._job_labels(),
         )
-        with boundary(f"load {local}"):
-            job = self.client.load_table_from_file(
-                io.BytesIO(payload.encode()), self.ref(local), job_config=config, location=self.location
-            )
-            job.result(timeout=self.timeout)
+
+        def attempt() -> None:
+            with boundary(f"load {local}"):
+                job = self.client.load_table_from_file(
+                    io.BytesIO(payload), self.ref(local), job_config=config, location=self.location
+                )
+                self._wait(job)
+
+        self._retrying(attempt, f"bigquery load {local}", retry)
+
+    def _expire(self, local: str) -> None:
+        table = bigquery.Table(self.ref(local))
+        table.expires = datetime.now(UTC) + LOAD_TABLE_TTL
+        try:
+            with boundary(f"expire {local}"):
+                self.client.update_table(table, ["expires"])
+        except PlatformError as exc:
+            # Only cleanup insurance: the write itself has not started yet and does not depend on it.
+            log.warning("could not set an expiry on %s: %s", local, exc)
 
     def _drop_quietly(self, local: str) -> None:
         # Cleanup of a staging or load table after the write it served has committed: a leftover
@@ -430,7 +556,9 @@ class BigQueryWarehouse(BaseWarehouse):
     def execute(self, sql: str, params: Sequence[Any] | None = None) -> None:
         if self._pending is None:
             statement, parameters = self._translate(sql, params, prefix="p")
-            self._run(statement.sql, parameters)
+            # DML that committed unseen would apply twice if rerun on any error; DDL here is
+            # IF EXISTS / OR REPLACE, or fails loudly the second time.
+            self._run(statement.sql, parameters, retry=is_refusal if statement.dml else is_transient)
             return
         statement, parameters = self._translate(sql, params, prefix=f"s{len(self._pending)}_p")
         if not statement.dml:
@@ -441,7 +569,7 @@ class BigQueryWarehouse(BaseWarehouse):
     def _translate(
         self, sql: str, params: Sequence[Any] | None, *, prefix: str
     ) -> tuple[Statement, list[QueryParameter]]:
-        statement = translate(sql, self.project, prefix=prefix)
+        statement = translate(sql, self.project, prefix=prefix, dataset_prefix=self.dataset_prefix)
         values = list(params or [])
         if statement.parameters != len(values):
             raise ValueError(f"{statement.parameters} placeholders, {len(values)} parameters")
@@ -452,17 +580,17 @@ class BigQueryWarehouse(BaseWarehouse):
 
     def tables(self) -> list[str]:
         names = []
-        for dataset in LAYERS:
+        for layer in LAYERS:
             try:
-                listed = list(self.client.list_tables(bigquery.DatasetReference(self.project, dataset)))
+                listed = list(self.client.list_tables(self.dataset_ref(layer)))
             except api_exceptions.NotFound:
                 continue
             except Exception as exc:
-                raise_translated(exc, f"list {dataset}")
+                raise_translated(exc, f"list {self.dataset(layer)}")
             names += [
-                local_name(dataset, t.table_id)
+                local_name(layer, t.table_id)
                 for t in listed
-                if not (dataset == "ops" and t.table_id.startswith(LOAD_PREFIX))
+                if not (layer == "ops" and t.table_id.startswith(LOAD_PREFIX))
             ]
         return sorted(names)
 
@@ -491,10 +619,10 @@ class BigQueryWarehouse(BaseWarehouse):
         partitioning = found.time_partitioning
         if partitioning is not None and partitioning.field == column and partitioning.type_ == "DAY":
             # Partition metadata instead of the table (monitoring/freshness_and_volume.sql).
-            dataset, name = split_name(table)
+            layer, name = split_name(table)
             rows = self._run(
                 f"SELECT MAX(PARSE_DATE('%Y%m%d', partition_id)) AS v "
-                f"FROM `{self.project}`.{dataset}.INFORMATION_SCHEMA.PARTITIONS "
+                f"FROM `{self.project}`.{self.dataset(layer)}.INFORMATION_SCHEMA.PARTITIONS "
                 f"WHERE table_name = @table AND total_rows > 0 "
                 f"AND partition_id NOT IN ('__NULL__', '__UNPARTITIONED__')",
                 [bigquery.ScalarQueryParameter("table", "STRING", name)],
@@ -515,14 +643,26 @@ class BigQueryWarehouse(BaseWarehouse):
     def ensure_table(self, name: str, schema: Schema) -> None:
         self._ensure(name, schema)
 
-    def _ensure(self, name: str, schema: Schema, cluster_by: Sequence[str] = ()) -> None:
+    def _ensure(self, name: str, schema: Schema, cluster_by: Sequence[str] = ()) -> list[str]:
+        """Create the table, or add the writer's new columns as NULLABLE; the table's columns in its order."""
         wanted = {column: bigquery_type(kind) for column, kind in {**schema, LOADED_AT: "TIMESTAMP"}.items()}
         table = self._table(name)
         if table is not None:
             actual = {f.name: canonical_type(f.field_type) for f in table.schema}
-            if actual != wanted:
-                raise SchemaMismatch(f"{name}: table has {actual}, writer declares {wanted}")
-            return
+            added = added_columns(name, actual, wanted)
+            if added:
+                # Appending NULLABLE fields is the one schema change BigQuery applies in place;
+                # existing rows read NULL and no reader loses a column.
+                table.schema = [*table.schema, *(bigquery.SchemaField(c, wanted[c], mode="NULLABLE") for c in added)]
+                with boundary(f"add {', '.join(added)} to {name}"):
+                    self.client.update_table(table, ["schema"])
+                log.warning(
+                    "%s: added %s as nullable",
+                    name,
+                    ", ".join(f"{c} {wanted[c]}" for c in added),
+                    extra={"event": "schema_evolved", "table": name, "columns": added},
+                )
+            return [*actual, *added]
         new = bigquery.Table(
             self.ref(name), schema=[bigquery.SchemaField(column, kind) for column, kind in wanted.items()]
         )
@@ -535,6 +675,7 @@ class BigQueryWarehouse(BaseWarehouse):
             new.clustering_fields = list(cluster_by)
         with boundary(f"create {name}"):
             self.client.create_table(new, exists_ok=True)
+        return list(wanted)
 
     def _rewrite(
         self,
@@ -565,10 +706,12 @@ class BigQueryWarehouse(BaseWarehouse):
                 rows,
                 write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
                 create_disposition=bigquery.CreateDisposition.CREATE_IF_NEEDED,
+                retry=is_transient,
             )
+            self._expire(load)
             columns = ", ".join(f"`{c}`" for c in schema)
-            # One load table per target and one writer per target at a time; the count catches a
-            # second writer that replaced the load table in between.
+            # The load table is this write's own; the count stops the script if it was replaced or
+            # cut short in between, before anything in the target is deleted.
             checks.append(
                 f"ASSERT (SELECT COUNT(*) FROM {self.sql_name(load)}) = @rows\n"
                 "AS 'load table holds the rows of this run';"
@@ -579,20 +722,28 @@ class BigQueryWarehouse(BaseWarehouse):
             )
             parameters += [query_parameter("rows", len(rows)), query_parameter("loaded_at", loaded_at)]
         script = "\n".join([*checks, "BEGIN TRANSACTION;", *body, "COMMIT TRANSACTION;"])
-        self._run(script, parameters)
-        if rows:
-            self._drop_quietly(load)
+        try:
+            # Rerunning the script gives the same table: the window is deleted again and refilled
+            # from the same load table. A transaction that lost to a concurrent writer of this
+            # table was rolled back and is retried here; if the retries run out the error goes up
+            # and the target keeps the rows it had.
+            self._run(script, parameters, retry=is_transient)
+        finally:
+            if rows:
+                self._drop_quietly(load)
 
     def _append(self, table: str, schema: Schema, rows: list[Mapping[str, Any]], *, loaded_at: datetime) -> None:
-        self._ensure(table, schema)
+        order = self._ensure(table, schema)
         if not rows:
             return
+        types = {**schema, LOADED_AT: "TIMESTAMP"}
         self._load(
             table,
-            {**schema, LOADED_AT: "TIMESTAMP"},
+            {column: types[column] for column in order},  # the table's own field order
             [{**row, LOADED_AT: loaded_at} for row in rows],
             write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
             create_disposition=bigquery.CreateDisposition.CREATE_NEVER,
+            retry=is_refusal,
         )
 
     def swap(self, target: str, staging: str) -> None:
@@ -602,9 +753,15 @@ class BigQueryWarehouse(BaseWarehouse):
             create_disposition=bigquery.CreateDisposition.CREATE_IF_NEEDED,
             labels=self._job_labels(),
         )
-        with boundary(f"copy {staging} to {target}"):
-            job = self.client.copy_table(self.ref(staging), self.ref(target), job_config=config, location=self.location)
-            job.result(timeout=self.timeout)
+
+        def attempt() -> None:
+            with boundary(f"copy {staging} to {target}"):
+                job = self.client.copy_table(
+                    self.ref(staging), self.ref(target), job_config=config, location=self.location
+                )
+                self._wait(job)
+
+        self._retrying(attempt, f"bigquery copy {staging}", is_transient)
         self._drop_quietly(staging)
 
     def create_table_as(
@@ -612,7 +769,7 @@ class BigQueryWarehouse(BaseWarehouse):
     ) -> None:
         if self._pending is not None:
             raise ValueError("BigQuery does not allow DDL inside a transaction")
-        statement = translate(select, self.project)
+        statement = translate(select, self.project, dataset_prefix=self.dataset_prefix)
         if statement.parameters:
             raise ValueError("create_table_as takes a SELECT without parameters")
         ddl = f"CREATE OR REPLACE TABLE {self.sql_name(name)}"
@@ -634,7 +791,10 @@ class BigQueryWarehouse(BaseWarehouse):
             self._pending, self._pending_params = None, []
         if statements:
             # Without an exception handler a failing statement ends the script and the open
-            # transaction is rolled back.
+            # transaction is rolled back. Only a refused script is rerun: one that committed
+            # unseen would apply its DML twice.
             self._run(
-                "\n".join(["BEGIN TRANSACTION;", *(f"{s};" for s in statements), "COMMIT TRANSACTION;"]), parameters
+                "\n".join(["BEGIN TRANSACTION;", *(f"{s};" for s in statements), "COMMIT TRANSACTION;"]),
+                parameters,
+                retry=is_refusal,
             )

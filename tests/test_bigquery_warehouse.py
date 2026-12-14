@@ -9,10 +9,11 @@ statements is not tested anywhere in this repository.
 from __future__ import annotations
 
 import json
+import random
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -75,9 +76,16 @@ class Job:
     destination: Any = None
     source: Any = None
     rows: list[dict[str, Any]] = field(default_factory=list)
+    error: BaseException | None = None
+    cancelled: bool = False
 
     def result(self, timeout=None):
+        if self.error is not None:
+            raise self.error
         return self.rows
+
+    def cancel(self):
+        self.cancelled = True
 
     @property
     def params(self) -> dict[str, Any]:
@@ -99,6 +107,15 @@ class FakeClient:
         self.copies: list[Job] = []
         self.deleted: list[str] = []
         self.created: list[Any] = []
+        self.updates: list[tuple[str, list[str]]] = []
+        self.created_datasets: list[tuple[str, str]] = []
+        # dataset -> location; None: every dataset exists, in EU like the warehouse of `make`.
+        self.dataset_locations: dict[str, str] | None = None
+        # Raised by the next query (or load) jobs, one each, before the job is recorded.
+        self.failures: list[BaseException] = []
+        self.load_failures: list[BaseException] = []
+        self.attempts = 0
+        self.timeouts = 0
 
     @staticmethod
     def key(ref) -> str:
@@ -114,8 +131,11 @@ class FakeClient:
         return table
 
     def query(self, sql, job_config=None, location=None):
+        self.attempts += 1
         if self.fail is not None:
             raise self.fail
+        if self.failures:
+            raise self.failures.pop(0)
         assert job_config.maximum_bytes_billed == CAP, "every query job carries the bytes cap"
         assert job_config.use_legacy_sql is False
         assert "step" in job_config.labels, "every job carries the step label"
@@ -126,10 +146,16 @@ class FakeClient:
             name = sql.split()[4].replace(f"`{PROJECT}`.", "")
             self.add(name, {"k": "STRING", "date": "DATE"}, rows=1)
         job.rows = self.answer(sql, job.params)
+        if self.timeouts:
+            self.timeouts -= 1
+            job.error = TimeoutError()
         return job
 
     def load_table_from_file(self, file, destination, job_config=None, location=None):
         assert "step" in job_config.labels
+        self.attempts += 1
+        if self.load_failures:
+            raise self.load_failures.pop(0)
         rows = [json.loads(line) for line in file.read().decode().splitlines()]
         job = Job(config=job_config, destination=self.key(destination), rows=rows)
         self.loads.append(job)
@@ -154,16 +180,44 @@ class FakeClient:
         self.catalog[f"{table.dataset_id}.{table.table_id}"] = table
         return table
 
+    def update_table(self, table, fields):
+        self.updates.append((self.key(table.reference), list(fields)))
+        if "schema" in fields:
+            self.catalog[self.key(table.reference)] = table
+        return table
+
     def list_tables(self, dataset):
         return [t for k, t in self.catalog.items() if k.startswith(f"{dataset.dataset_id}.")]
+
+    def get_dataset(self, ref):
+        locations = self.dataset_locations
+        if locations is not None and ref.dataset_id not in locations:
+            raise api_exceptions.NotFound(f"Not found: Dataset {ref.project}:{ref.dataset_id}")
+        dataset = bigquery.Dataset(ref)
+        dataset.location = "EU" if locations is None else locations[ref.dataset_id]
+        return dataset
+
+    def create_dataset(self, dataset, exists_ok=False):
+        self.created_datasets.append((dataset.dataset_id, dataset.location))
+        return dataset
 
     def close(self):
         pass
 
 
-def make(client: FakeClient, **labels: str) -> BigQueryWarehouse:
+def make(
+    client: FakeClient, *, sleeps: list[float] | None = None, dataset_prefix: str = "", **labels: str
+) -> BigQueryWarehouse:
+    waits = sleeps if sleeps is not None else []
     return BigQueryWarehouse(
-        PROJECT, client=client, maximum_bytes_billed=CAP, labels={"step": "test", **labels}, location="EU"
+        PROJECT,
+        client=client,
+        maximum_bytes_billed=CAP,
+        labels={"step": "test", **labels},
+        location="EU",
+        dataset_prefix=dataset_prefix,
+        sleep=waits.append,
+        rng=random.Random(0),
     )
 
 
@@ -307,7 +361,7 @@ def test_replace_window_loads_then_swaps_the_window_in_one_transaction(bq, clien
     assert {f.name: f.field_type for f in created.schema}["spend"] == "NUMERIC"
 
     load = client.loads[0]
-    assert load.destination == "ops.load_bronze_meta_campaign_daily"
+    assert re.fullmatch(r"ops\.load_bronze_meta_campaign_daily_[0-9a-f]{12}", load.destination)
     assert load.config.write_disposition == "WRITE_TRUNCATE"
     assert load.config.source_format == "NEWLINE_DELIMITED_JSON"
     assert {f.name: f.field_type for f in load.config.schema} == {
@@ -335,7 +389,9 @@ def test_replace_window_loads_then_swaps_the_window_in_one_transaction(bq, clien
         "rows": 2,
         "loaded_at": LOADED.replace(tzinfo=UTC),
     }
-    assert client.deleted == ["ops.load_bronze_meta_campaign_daily"]
+    # The load table expires by itself if the run dies before it drops the table.
+    assert client.updates == [(load.destination, ["expires"])]
+    assert client.deleted == [load.destination]
 
 
 def test_an_empty_scope_rewrite_only_deletes(bq, client):
@@ -384,10 +440,34 @@ def test_append_is_one_load_job_with_the_stamp(bq, client):
     assert client.queries == []
 
 
-def test_a_drifted_table_is_refused(bq, client):
-    client.add("ops.run_log", {"run_id": "STRING", "_loaded_at": "TIMESTAMP"}, partition="run_date")
-    with pytest.raises(SchemaMismatch):
-        bq.ensure_table(RUN_LOG, {"run_id": "VARCHAR", "rows": "BIGINT"})
+@pytest.mark.parametrize(
+    "table, case",
+    [
+        ({"run_id": "STRING", "legacy_flag": "BOOLEAN", "_loaded_at": "TIMESTAMP"}, "dropped"),
+        ({"run_id": "INTEGER", "_loaded_at": "TIMESTAMP"}, "retyped"),
+    ],
+)
+def test_a_drifted_table_is_refused(bq, client, table, case):
+    client.add("ops.run_log", table, partition="run_date")
+    with pytest.raises(SchemaMismatch, match="migrate it by hand"):
+        bq.ensure_table(RUN_LOG, {"run_id": "VARCHAR"})
+    assert client.updates == [] and client.created == []
+
+
+def test_a_new_column_is_added_as_nullable_in_place(bq, client, caplog):
+    client.add("ops.build_log", {"model": "STRING", "as_of": "DATE", "_loaded_at": "TIMESTAMP"}, partition="as_of")
+    schema = {"model": "VARCHAR", "as_of": "DATE", "rows": "BIGINT"}
+    bq.append(BUILD_LOG, schema, [{"model": "m", "as_of": DAY, "rows": 3}], loaded_at=LOADED)
+    assert client.updates == [("ops.build_log", ["schema"])]
+    added = client.catalog["ops.build_log"].schema[-1]
+    assert (added.name, added.field_type, added.mode) == ("rows", "INT64", "NULLABLE")
+    (load,) = client.loads
+    # The load follows the table's field order, where the new column comes last.
+    assert [f.name for f in load.config.schema] == ["model", "as_of", "_loaded_at", "rows"]
+    assert any(getattr(r, "event", None) == "schema_evolved" for r in caplog.records)
+    # The second write finds the column and changes nothing.
+    bq.append(BUILD_LOG, schema, [], loaded_at=LOADED)
+    assert len(client.updates) == 1
 
 
 def test_legacy_type_names_from_the_api_match(bq, client):
@@ -499,7 +579,7 @@ def test_row_count_reads_table_metadata(client):
 
 def test_tables_lists_local_names_without_load_tables(client):
     client.add("ops.run_log", {"x": "STRING"})
-    client.add("ops.load_bronze_meta_campaign_daily", {"x": "STRING"})
+    client.add("ops.load_bronze_meta_campaign_daily_0123456789ab", {"x": "STRING"})
     client.add("gold._stg_pacing", {"x": "STRING"})
     assert make(client).tables() == ["_stg_gold_pacing", "ops_run_log"]
 
@@ -528,7 +608,7 @@ def test_a_collector_run_writes_bronze_and_the_run_log(world):
     assert not result.failed, result.failed
 
     bronze, run_log = client.loads
-    assert bronze.destination == "ops.load_bronze_meta_campaign_daily"
+    assert bronze.destination.startswith("ops.load_bronze_meta_campaign_daily_")
     assert bronze.rows and all(isinstance(r["spend"], str) for r in bronze.rows)
     assert bronze.config.labels == {"step": "collector", "model": "meta"}
     script = next(q for q in client.queries if "BEGIN TRANSACTION" in q.sql)
@@ -674,6 +754,155 @@ def test_a_missing_table_is_not_an_error_but_a_failed_lookup_is():
     assert caught.value.kind == FailureClass.TRANSIENT
 
 
+# -- datasets -------------------------------------------------------------------
+
+
+def test_a_dataset_prefix_names_every_dataset(client):
+    bq = make(client, dataset_prefix="dev_")
+    client.add("dev_bronze.meta_campaign_daily", {"date": "DATE"}, partition="date")
+    client.add("dev_ops.run_log", {"x": "STRING"})
+    bq.query("SELECT COUNT(*) AS n FROM bronze_meta_campaign_daily WHERE date >= ?", [DAY])
+    assert "`sandbox-project`.dev_bronze.meta_campaign_daily" in client.queries[-1].sql
+    assert bq.max_date("bronze_meta_campaign_daily") is None
+    assert "`sandbox-project`.dev_bronze.INFORMATION_SCHEMA.PARTITIONS" in client.queries[-1].sql
+    assert bq.ref("ops_run_log").dataset_id == "dev_ops"
+    assert bq.tables() == ["bronze_meta_campaign_daily", "ops_run_log"]
+
+
+@pytest.mark.parametrize("prefix", ["dev-", "a.b", "x y"])
+def test_a_dataset_prefix_bigquery_would_refuse_is_refused_here(client, prefix):
+    with pytest.raises(ValueError, match="dataset prefix"):
+        make(client, dataset_prefix=prefix)
+
+
+def test_missing_datasets_stop_a_command_before_it_writes(client):
+    client.dataset_locations = {"ops": "EU"}
+    with pytest.raises(PlatformError, match="init-warehouse") as caught:
+        make(client).check_datasets(["ops", "bronze"])
+    assert caught.value.kind == FailureClass.CONFIG
+
+
+def test_a_dataset_in_another_location_is_refused(client):
+    client.dataset_locations = {"ops": "EU", "bronze": "US"}
+    with pytest.raises(PlatformError, match="bronze is in US, the jobs run in EU") as caught:
+        make(client).check_datasets(["ops", "bronze"])
+    assert caught.value.kind == FailureClass.CONFIG
+    make(client).check_datasets(["ops"])
+
+
+def test_init_creates_the_layer_datasets_in_the_location(client):
+    assert make(client, dataset_prefix="t_").create_datasets() == [
+        "t_config",
+        "t_bronze",
+        "t_silver",
+        "t_gold",
+        "t_ops",
+    ]
+    assert {location for _, location in client.created_datasets} == {"EU"}
+
+
+# -- retries and concurrency ----------------------------------------------------
+
+CONCURRENT = "Transaction is aborted due to concurrent update against table sandbox-project.bronze.x"
+
+
+def test_a_read_is_retried_after_a_transient_failure(client):
+    sleeps: list[float] = []
+    client.failures = [api_exceptions.ServiceUnavailable("x"), api_exceptions.InternalServerError("y")]
+    client.answer = lambda sql, params: [{"n": 1}]
+    assert make(client, sleeps=sleeps).scalar("SELECT 1 AS n FROM ops_run_log") == 1
+    assert client.attempts == 3 and len(sleeps) == 2
+
+
+def test_a_timed_out_job_is_cancelled_before_the_retry(client):
+    client.timeouts = 1
+    client.answer = lambda sql, params: [{"n": 1}]
+    assert make(client).scalar("SELECT 1 AS n FROM ops_run_log") == 1
+    first, second = client.queries
+    assert first.cancelled and not second.cancelled
+
+
+def test_a_window_write_that_loses_to_a_concurrent_writer_is_rerun(bq, client):
+    client.failures = [api_exceptions.BadRequest(CONCURRENT)]
+    bq.replace_window(
+        "bronze_meta_campaign_daily", META_SCHEMA, META_ROWS, start=DAY - timedelta(days=3), end=DAY, loaded_at=LOADED
+    )
+    (load,) = client.loads
+    (script,) = client.queries  # the aborted attempt never committed; the rerun did
+    assert client.attempts == 3  # one load, two scripts
+    assert load.destination.split(".")[1] in script.sql
+    assert client.deleted == [load.destination]
+
+
+def test_a_window_write_that_keeps_failing_leaves_the_table_and_says_so(client):
+    sleeps: list[float] = []
+    bq = make(client, sleeps=sleeps)
+    client.fail = api_exceptions.BadRequest(CONCURRENT)
+    with pytest.raises(PlatformError, match="concurrent update"):
+        bq.replace_window(
+            "bronze_meta_campaign_daily",
+            META_SCHEMA,
+            META_ROWS,
+            start=DAY - timedelta(days=3),
+            end=DAY,
+            loaded_at=LOADED,
+        )
+    assert client.attempts == 1 + bq.retry_policy.attempts
+    assert client.queries == []  # no script ever ran to its end
+    assert client.deleted == [client.loads[0].destination]  # its own load table, nothing else
+
+
+def test_a_transaction_is_rerun_only_when_bigquery_refused_it(client):
+    bq = make(client)
+    client.failures = [api_exceptions.BadRequest(CONCURRENT)]
+    with bq.transaction():
+        bq.execute("DELETE FROM silver_media_daily WHERE date >= ?", [DAY])
+    assert client.attempts == 2 and len(client.queries) == 1
+
+    client.failures = [api_exceptions.InternalServerError("lost")]
+    with pytest.raises(PlatformError), bq.transaction():
+        bq.execute("DELETE FROM silver_media_daily WHERE date >= ?", [DAY])
+    # It may have committed before the error: a rerun could apply it twice.
+    assert client.attempts == 3
+
+
+def test_an_append_is_rerun_on_a_rate_limit_but_not_on_a_lost_answer(client):
+    bq = make(client)
+    rows = [{"model": "m", "as_of": DAY}]
+    client.load_failures = [forbidden("rateLimitExceeded")]
+    bq.append(BUILD_LOG, {"model": "VARCHAR", "as_of": "DATE"}, rows, loaded_at=LOADED)
+    assert len(client.loads) == 1
+
+    client.load_failures = [requests.ConnectionError("reset")]
+    with pytest.raises(PlatformError):
+        bq.append(BUILD_LOG, {"model": "VARCHAR", "as_of": "DATE"}, rows, loaded_at=LOADED)
+    assert len(client.loads) == 1
+
+
+def test_dml_outside_a_transaction_is_not_rerun_on_a_transient_error(client):
+    client.failures = [api_exceptions.ServiceUnavailable("x")]
+    with pytest.raises(PlatformError):
+        make(client).execute("DELETE FROM silver_media_daily WHERE date >= ?", [DAY])
+    client.failures = [api_exceptions.ServiceUnavailable("x")]
+    make(client).execute("DROP TABLE IF EXISTS _stg_silver_media_daily")
+    assert client.attempts == 3
+
+
+def test_a_publication_copy_is_retried(bq, client):
+    attempts = []
+
+    def flaky(source, destination, job_config=None, location=None):
+        attempts.append(destination)
+        if len(attempts) == 1:
+            raise api_exceptions.ServiceUnavailable("x")
+        return Job()
+
+    client.copy_table = flaky
+    bq.swap("gold_pacing", "_stg_gold_pacing")
+    assert len(attempts) == 2
+    assert client.deleted == ["gold._stg_pacing"]
+
+
 # -- selection ------------------------------------------------------------------
 
 
@@ -705,6 +934,40 @@ def test_the_environment_selects_bigquery(monkeypatch):
     assert cli.main(["seed-registry"]) == 0
     assert made == {"project": PROJECT, "location": "EU"}
     load = client.loads[0]
-    assert load.destination == "ops.load_config_platform_accounts"
+    assert load.destination.startswith("ops.load_config_platform_accounts_")
     assert load.config.labels == {"step": "seed-registry"}
     assert "DELETE FROM `sandbox-project`.config.platform_accounts WHERE TRUE" in client.queries[0].sql
+
+
+def bigquery_env(monkeypatch, client: FakeClient, **extra: str) -> None:
+    monkeypatch.setattr("adtech.bigquery.bigquery.Client", lambda project, location: client)
+    monkeypatch.setenv("ADTECH_WAREHOUSE", "bigquery")
+    monkeypatch.setenv("ADTECH_BQ_PROJECT", PROJECT)
+    monkeypatch.setenv("ADTECH_BQ_LOCATION", "EU")
+    monkeypatch.setenv("ADTECH_BQ_MAX_BYTES_BILLED", str(CAP))
+    for name, value in extra.items():
+        monkeypatch.setenv(name, value)
+
+
+def test_bigquery_is_what_cloud_run_runs(monkeypatch):
+    client = FakeClient()
+    bigquery_env(monkeypatch, client, CLOUD_RUN_JOB="adtech-seed")
+    assert cli.main(["seed-registry"]) == 0
+
+
+def test_a_command_stops_before_writing_when_a_dataset_is_missing(monkeypatch, capsys):
+    client = FakeClient()
+    client.dataset_locations = {"config": "EU", "bronze": "EU"}
+    bigquery_env(monkeypatch, client)
+    assert cli.main(["collect", "--only", "meta"]) == 2
+    assert client.attempts == 0 and client.created == []
+    assert "dataset sandbox-project.ops does not exist" in capsys.readouterr().out
+
+
+def test_init_warehouse_creates_prefixed_datasets(monkeypatch, capsys):
+    client = FakeClient()
+    client.dataset_locations = {}  # nothing exists yet: init does not check first
+    bigquery_env(monkeypatch, client, ADTECH_BQ_DATASET_PREFIX="ci_")
+    assert cli.main(["init-warehouse"]) == 0
+    assert [name for name, _ in client.created_datasets] == ["ci_config", "ci_bronze", "ci_silver", "ci_gold", "ci_ops"]
+    assert "sandbox-project.ci_ops (EU)" in capsys.readouterr().out

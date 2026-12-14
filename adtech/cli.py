@@ -10,9 +10,11 @@ adtech health                     # the watchdog: freshness, stale accounts, mis
 adtech status                     # today's run log: every collector and account, with failure classes
 adtech report
 adtech seed-registry              # write the synthetic account registry, if the warehouse has none
+adtech init-warehouse --warehouse bigquery --project dev-project --dataset-prefix dev_
 
 collect, backfill, build, health, status, freshness, report and seed-registry run on DuckDB (--db)
 or on BigQuery (--warehouse bigquery --project ..., or ADTECH_WAREHOUSE=bigquery and ADTECH_BQ_PROJECT).
+On Cloud Run they refuse DuckDB: the job's file system goes away with the job, and the data with it.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from typing import Any
 
 from adtech.collectors import AccountCollector, build_collectors
 from adtech.context import NORMAL, RETRY, RunContext
+from adtech.errors import PlatformError
 from adtech.logging_setup import setup_logging
 from adtech.monitoring.freshness import lagging_tables
 from adtech.monitoring.health import ERROR, LogSink, health_check
@@ -45,11 +48,31 @@ DEMO_TODAY = date(2026, 12, 1)
 # The migration demo reconciles the two weeks before this day.
 MIGRATION_TODAY = date(2026, 11, 15)
 
+log = logging.getLogger(__name__)
+
 DUCKDB, BIGQUERY = "duckdb", "bigquery"
 # Replays and demos build whole warehouses from scratch: thousands of jobs on BigQuery, so local only.
 LOCAL_ONLY = {"demo", "scenarios", "migration-demo"}
 # The `step` label of BigQuery jobs, which sql/bigquery/monitoring/cost_by_step.sql groups by.
 STEPS = {"collect": "collector", "backfill": "collector", "build": "build", "health": "watchdog"}
+ALL_LAYERS = ("config", "bronze", "silver", "gold", "ops")
+# The datasets a command reads or writes, checked before it starts (load tables live in ops).
+DATASETS = {
+    "collect": ("config", "bronze", "ops"),
+    "backfill": ("config", "bronze", "ops"),
+    "health": ("config", "bronze", "ops"),
+    "build": ALL_LAYERS,
+    "report": ALL_LAYERS,
+    "status": ("ops",),
+    "freshness": ("bronze",),
+    "seed-registry": ("config", "ops"),
+}
+# Set by Cloud Run in every job execution and every service instance.
+CLOUD_RUN_VARIABLES = ("CLOUD_RUN_JOB", "K_SERVICE")
+
+
+def on_cloud_run() -> str | None:
+    return next((name for name in CLOUD_RUN_VARIABLES if os.environ.get(name)), None)
 
 
 def default_today(command: str) -> date:
@@ -66,12 +89,18 @@ def open_warehouse(args) -> BaseWarehouse:
         return Warehouse(args.db)
     from adtech.bigquery import BigQueryWarehouse  # the client library is an optional dependency
 
-    return BigQueryWarehouse(
+    wh = BigQueryWarehouse(
         args.project,
         location=args.location,
         maximum_bytes_billed=args.max_bytes_billed,
         labels={"step": STEPS.get(args.command, args.command)},
+        dataset_prefix=args.dataset_prefix,
     )
+    if args.command in DATASETS:
+        # Before the first write: a missing dataset or one in another location fails the command
+        # here, not halfway through a run that already rewrote some tables.
+        wh.check_datasets(DATASETS[args.command])
+    return wh
 
 
 def _table(rows: list[dict[str, Any]], columns: list[tuple[str, str, str]]) -> str:
@@ -383,6 +412,16 @@ def cmd_seed_registry(args) -> int:
     return 0
 
 
+def cmd_init_warehouse(args) -> int:
+    from adtech.bigquery import LAYERS, BigQueryWarehouse
+
+    wh = open_warehouse(args)
+    assert isinstance(wh, BigQueryWarehouse)
+    for name in wh.create_datasets(LAYERS):
+        print(f"{args.project}.{name} ({args.location})")
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", default="adtech.duckdb", help="DuckDB file (default: %(default)s)")
@@ -415,6 +454,11 @@ def parser() -> argparse.ArgumentParser:
         type=int,
         default=int(env("ADTECH_BQ_MAX_BYTES_BILLED", str(10 * 1024**3))),
         help="cap per BigQuery query job; a query that would bill more fails (default: %(default)s)",
+    )
+    common.add_argument(
+        "--dataset-prefix",
+        default=env("ADTECH_BQ_DATASET_PREFIX", ""),
+        help="prefix of the BigQuery datasets, for an isolated copy in one project (default: none)",
     )
 
     p = argparse.ArgumentParser(prog="adtech", description=__doc__.split("\n")[0])
@@ -463,6 +507,11 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "seed-registry", parents=[common], help="write the synthetic account registry if there is none"
     ).set_defaults(func=cmd_seed_registry)
+    sub.add_parser(
+        "init-warehouse",
+        parents=[common],
+        help="create the BigQuery datasets in a dev project (Terraform creates the deployed ones)",
+    ).set_defaults(func=cmd_init_warehouse)
     return p
 
 
@@ -471,6 +520,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.today is None:
         args.today = default_today(args.command)
     setup_logging(json_lines=args.json_logs)
+    if args.warehouse == DUCKDB:
+        if variable := on_cloud_run():
+            # Cloud Run gives each execution a fresh in-memory file system: a DuckDB warehouse would
+            # start empty every morning and vanish when the job ends.
+            log.error(
+                "%s is set: this is Cloud Run, where a DuckDB file does not outlive the job; "
+                "set ADTECH_WAREHOUSE=bigquery",
+                variable,
+                extra={"event": "unsupported_deployment"},
+            )
+            return 2
+        if args.command == "init-warehouse":
+            print("init-warehouse is for BigQuery; a DuckDB file creates its tables on first write", file=sys.stderr)
+            return 2
     if args.warehouse == BIGQUERY:
         if args.command in LOCAL_ONLY:
             print(f"{args.command} runs on DuckDB only", file=sys.stderr)
@@ -478,7 +541,13 @@ def main(argv: list[str] | None = None) -> int:
         if not args.project:
             print("--warehouse bigquery needs --project or ADTECH_BQ_PROJECT", file=sys.stderr)
             return 2
-    return args.func(args)
+    try:
+        return args.func(args)
+    except PlatformError as exc:
+        if exc.platform == "bigquery" and exc.status == "dataset":
+            log.error("%s", exc, extra={"event": "unsupported_deployment"})
+            return 2
+        raise
 
 
 if __name__ == "__main__":

@@ -109,10 +109,34 @@ def test_stale_keys_are_the_ones_not_rewritten_today(wh):
     assert stale == {"b"}
 
 
-def test_a_drifted_table_is_not_written_to(wh):
-    wh.execute("CREATE TABLE t (date DATE, account_id VARCHAR, _loaded_at TIMESTAMP)")
-    with pytest.raises(SchemaMismatch):
+@pytest.mark.parametrize(
+    "existing",
+    [
+        "date DATE, account_id VARCHAR, value BIGINT, legacy_flag BOOLEAN",  # the writer would drop a column
+        "date DATE, account_id VARCHAR, value DOUBLE",  # the writer would retype one
+    ],
+)
+def test_a_drifted_table_is_not_written_to(wh, existing):
+    wh.execute(f"CREATE TABLE t ({existing}, _loaded_at TIMESTAMP)")
+    with pytest.raises(SchemaMismatch, match="migrate it by hand"):
         wh.replace_window("t", SCHEMA, [], start=date(2026, 10, 8), end=date(2026, 10, 10), loaded_at=DAY2)
+
+
+def test_a_new_column_is_added_as_nullable(wh):
+    wh.execute("CREATE TABLE t (date DATE, account_id VARCHAR, _loaded_at TIMESTAMP)")
+    wh.execute("INSERT INTO t VALUES (DATE '2026-10-01', 'a', TIMESTAMP '2026-10-02 07:00:00')")
+    wh.replace_window(
+        "t",
+        SCHEMA,
+        rows("b", date(2026, 10, 8), date(2026, 10, 8), 5),
+        start=date(2026, 10, 8),
+        end=date(2026, 10, 10),
+        loaded_at=DAY2,
+    )
+    assert wh.query("SELECT account_id, value FROM t ORDER BY 1") == [
+        {"account_id": "a", "value": None},
+        {"account_id": "b", "value": 5},
+    ]
 
 
 def test_swap_replaces_the_target_in_one_step(wh):

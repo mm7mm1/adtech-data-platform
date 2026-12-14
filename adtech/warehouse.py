@@ -30,7 +30,27 @@ _INSERT_CHUNK = 500
 
 
 class SchemaMismatch(RuntimeError):
-    """The table exists with other columns than the writer declares."""
+    """The table exists with columns the writer would drop or retype: a migration to do by hand."""
+
+
+SCHEMA_MIGRATION_DOC = "docs/operations.md, 'Changing a bronze schema'"
+
+
+def added_columns(table: str, actual: Mapping[str, str], wanted: Mapping[str, str]) -> list[str]:
+    """The columns `wanted` adds to `actual`, in the writer's order; types already normalised by the engine.
+
+    Adding a column is safe to apply on write: old rows read NULL, and no reader loses anything.
+    Dropping or retyping one is not: a silver model or a dashboard may read it, and a narrowing
+    cast can lose money. Those are refused and left to the documented migration.
+    """
+    dropped = [c for c in actual if c not in wanted]
+    retyped = [f"{c} {actual[c]} -> {wanted[c]}" for c in wanted if c in actual and actual[c] != wanted[c]]
+    if dropped or retyped:
+        changes = ([f"drops {', '.join(dropped)}"] if dropped else []) + (
+            [f"retypes {', '.join(retyped)}"] if retyped else []
+        )
+        raise SchemaMismatch(f"{table}: the writer {'; '.join(changes)}; migrate it by hand ({SCHEMA_MIGRATION_DOC})")
+    return [c for c in wanted if c not in actual]
 
 
 @dataclass(frozen=True)
@@ -73,7 +93,10 @@ class BaseWarehouse(ABC):
 
     @abstractmethod
     def ensure_table(self, name: str, schema: Schema) -> None:
-        """Create the table with `schema` plus `_loaded_at`, or check that it already has exactly those columns."""
+        """Create the table with `schema` plus `_loaded_at`, or bring an existing one to it.
+
+        New columns are added as nullable; a dropped or retyped column raises `SchemaMismatch`.
+        """
 
     @abstractmethod
     def transaction(self) -> AbstractContextManager[None]:
@@ -243,6 +266,10 @@ def _check_rows(table: str, schema: Schema, rows: Iterable[Mapping[str, Any]]) -
             raise ValueError(f"{table}: row without {missing}: {dict(row)}")
 
 
+def _duckdb_type(kind: str) -> str:
+    return kind.upper().replace(" ", "")
+
+
 class Warehouse(BaseWarehouse):
     """DuckDB: a file or memory database. Runs the whole pipeline locally."""
 
@@ -307,11 +334,12 @@ class Warehouse(BaseWarehouse):
             columns = ", ".join(f"{column} {kind}" for column, kind in wanted.items())
             self.execute(f"CREATE TABLE {name} ({columns})")
             return
-        actual = self.columns(name)
-        if {c: t.upper() for c, t in actual.items()} != {c: t.upper() for c, t in wanted.items()}:
-            # An explicit schema is the contract silver reads against; a drifted
-            # table is a migration to do by hand, not something to append to.
-            raise SchemaMismatch(f"{name}: table has {actual}, writer declares {wanted}")
+        actual = {c: _duckdb_type(t) for c, t in self.columns(name).items()}
+        added = added_columns(name, actual, {c: _duckdb_type(t) for c, t in wanted.items()})
+        for column in added:
+            self.execute(f"ALTER TABLE {name} ADD COLUMN {column} {wanted[column]}")
+        if added:
+            log.warning("%s: added nullable columns %s", name, ", ".join(added), extra={"event": "schema_evolved"})
 
     def _rewrite(
         self,

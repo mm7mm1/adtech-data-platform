@@ -11,6 +11,7 @@ pip install -e '.[dev]'
 adtech demo      # replays three months of scheduled runs (~3 s)
 pytest           # 76 tests; without the privacy extra 74 run (~7 s)
 ruff check . && ruff format --check .   # lint and format, also in CI
+mypy             # type check, also in CI
 ```
 
 ## Case study: the production system behind it

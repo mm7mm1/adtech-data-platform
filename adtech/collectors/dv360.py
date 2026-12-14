@@ -5,10 +5,12 @@ from __future__ import annotations
 import csv
 import io
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 
 from adtech.collectors.base import AccountCollector
-from adtech.errors import PlatformError
+from adtech.collectors.contract import check_header
+from adtech.errors import ConfigError, PlatformError
 from adtech.registry import Account
 
 SCHEMA = {
@@ -19,7 +21,7 @@ SCHEMA = {
     "currency": "VARCHAR",
     "impressions": "BIGINT",
     "clicks": "BIGINT",
-    "revenue": "DOUBLE",
+    "revenue": "DECIMAL(18,6)",
 }
 COLUMNS = {
     "Date": "date",
@@ -32,13 +34,13 @@ COLUMNS = {
 }
 
 
-def parse_report(text: str, account_id: str) -> list[dict[str, Any]]:
+def parse_report(text: str, account_id: str, drift: set[str] | None = None) -> list[dict[str, Any]]:
     """Data rows of a report file: a totals row without a date and a metadata footer follow them."""
     reader = csv.reader(io.StringIO(text))
     header = next(reader, [])
-    missing = sorted(set(COLUMNS) - set(header))
-    if missing:
-        raise ValueError(f"dv360 report without columns {missing}")
+    extra = check_header("dv360", header, COLUMNS) - {"Advertiser ID"}
+    if drift is not None:
+        drift |= extra
     index = {COLUMNS[name]: header.index(name) for name in COLUMNS}
     rows = []
     for record in reader:
@@ -55,7 +57,7 @@ def parse_report(text: str, account_id: str) -> list[dict[str, Any]]:
                 "currency": record[index["currency"]],
                 "impressions": int(record[index["impressions"]]),
                 "clicks": int(record[index["clicks"]]),
-                "revenue": float(record[index["revenue"]]),
+                "revenue": Decimal(record[index["revenue"]]),
             }
         )
     return rows
@@ -65,15 +67,19 @@ class Dv360Collector(AccountCollector):
     name = "dv360"
     table = "bronze_dv360_io_daily"
     schema = SCHEMA
+    natural_key = ("date", "insertion_order_id")
 
     def fetch_account(self, account: Account, start: date, end: date) -> list[dict[str, Any]]:
         # A local, so the narrowing to str holds inside the poll lambda.
         report_ref = account.report_id
         if not report_ref:
-            raise ValueError(f"dv360 account {account.account_id} has no report_id in the registry")
+            raise ConfigError(f"dv360 account {account.account_id} has no report_id in the registry")
         report_id = self.api.run_query(report_ref, account.account_id, start, end)
         path = self.poll(lambda: self._ready(report_ref, report_id), f"dv360 report {report_id}")
-        return parse_report(self.api.download(path), account.account_id)
+        drift: set[str] = set()
+        rows = parse_report(self.api.download(path), account.account_id, drift)
+        self.observe_drift(drift)
+        return rows
 
     def _ready(self, query_id: str, report_id: str) -> str | None:
         metadata = self.api.get_report(query_id, report_id)["metadata"]

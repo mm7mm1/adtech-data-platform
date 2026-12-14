@@ -97,6 +97,21 @@ class Warehouse:
         ).fetchall()
         return {r[0] for r in rows}
 
+    def key_dates(
+        self, table: str, key_column: str, *, start: date, end: date, date_column: str = "date"
+    ) -> dict[str, set[date]]:
+        """For each key, the dates in [start, end] the table holds rows for."""
+        if not self.table_exists(table):
+            return {}
+        rows = self.con.execute(
+            f"SELECT DISTINCT {key_column}, {date_column} FROM {table} WHERE {date_column} BETWEEN ? AND ?",
+            [start, end],
+        ).fetchall()
+        found: dict[str, set[date]] = {}
+        for key, day in rows:
+            found.setdefault(key, set()).add(day)
+        return found
+
     # -- writes --------------------------------------------------------------
 
     def ensure_table(self, name: str, schema: Schema) -> None:
@@ -161,6 +176,14 @@ class Warehouse:
         self.ensure_table(table, schema)
         with self.transaction():
             self.execute(f"DELETE FROM {table}")
+            self._insert(table, schema, rows, loaded_at)
+        return len(rows)
+
+    def append(self, table: str, schema: Schema, rows: Iterable[Mapping[str, Any]], *, loaded_at: datetime) -> int:
+        """Add rows to a log table (the run log); nothing is replaced."""
+        rows = list(rows)
+        self.ensure_table(table, schema)
+        with self.transaction():
             self._insert(table, schema, rows, loaded_at)
         return len(rows)
 

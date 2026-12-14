@@ -80,7 +80,8 @@ def test_a_transient_error_is_retried_within_the_run(wh, world, registry):
     sleeps = []
     summary = run(wh, world, DAY2, TikTokCollector, faults, sleeps=sleeps)
     assert account in summary.written and not summary.skipped
-    assert sleeps == [5.0]
+    # One wait: the first backoff step, 5 s, scaled down by at most half by the jitter.
+    assert len(sleeps) == 1 and 2.5 <= sleeps[0] <= 5.0
 
 
 def test_a_failed_account_is_skipped_and_keeps_its_rows(wh, world, registry, caplog):

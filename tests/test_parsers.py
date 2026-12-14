@@ -1,4 +1,5 @@
 from datetime import date
+from decimal import Decimal
 
 import pytest
 
@@ -19,7 +20,7 @@ def test_google_ads_converts_micros_and_fills_omitted_metrics():
         "999",
     )
     assert row["date"] == date(2026, 11, 2)
-    assert row["cost"] == pytest.approx(12.345678)
+    assert row["cost"] == Decimal("12.345678")  # exact: micros never pass through a float
     assert row["clicks"] == 0 and row["conversions"] == 0.0
 
 
@@ -55,7 +56,7 @@ def test_meta_row_keeps_the_bare_account_id():
         },
         "555",
     )
-    assert row["account_id"] == "555" and row["spend"] == 4.2 and row["purchases"] == 0
+    assert row["account_id"] == "555" and row["spend"] == Decimal("4.20") and row["purchases"] == 0
 
 
 def test_tiktok_error_inside_a_200_raises_with_its_code():
@@ -82,7 +83,7 @@ def test_tiktok_row_takes_the_date_from_the_timestamp():
         },
         "42",
     )
-    assert row["date"] == date(2026, 11, 2) and row["spend"] == 1.5 and row["conversions"] == 1
+    assert row["date"] == date(2026, 11, 2) and row["spend"] == Decimal("1.50") and row["conversions"] == 1
 
 
 DV360_REPORT = """Date,Advertiser ID,Insertion Order,Insertion Order ID,Advertiser Currency,Impressions,Clicks,Revenue (Adv Currency)
@@ -98,7 +99,7 @@ Date Range:,2026/11/01 to 2026/11/02
 def test_dv360_report_skips_totals_and_footer():
     rows = dv360.parse_report(DV360_REPORT, "7001")
     assert [r["date"] for r in rows] == [date(2026, 11, 1), date(2026, 11, 2)]
-    assert rows[1]["revenue"] == 3.9 and rows[1]["insertion_order_id"] == "88"
+    assert rows[1]["revenue"] == Decimal("3.90") and rows[1]["insertion_order_id"] == "88"
 
 
 def test_dv360_report_without_a_column_is_rejected():

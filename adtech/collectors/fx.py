@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from decimal import Decimal
 from functools import partial
 
 from adtech.collectors.base import Collector, RunSummary
@@ -10,7 +11,7 @@ from adtech.context import RunContext, days_between
 
 log = logging.getLogger(__name__)
 
-SCHEMA = {"date": "DATE", "currency": "VARCHAR", "units_per_usd": "DOUBLE"}
+SCHEMA = {"date": "DATE", "currency": "VARCHAR", "units_per_usd": "DECIMAL(18,8)"}
 
 
 class FxCollector(Collector):
@@ -29,7 +30,7 @@ class FxCollector(Collector):
                 # No fixing that day; the API answers with the previous one. Silver
                 # carries the last rate forward, so nothing is stored under this date.
                 continue
-            rows += [{"date": day, "currency": c, "units_per_usd": float(r)} for c, r in body["rates"].items()]
+            rows += [{"date": day, "currency": c, "units_per_usd": Decimal(str(r))} for c, r in body["rates"].items()]
         if not rows:
             raise RuntimeError(f"{self.name}: no fixing in {start}..{end}")
         summary = RunSummary(

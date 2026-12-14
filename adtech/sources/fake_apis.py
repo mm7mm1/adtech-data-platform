@@ -4,7 +4,9 @@ Each one keeps the response shape and the quirks of the real API that its
 collector has to handle: paging, async report jobs, CSV files wrapped in
 preambles and totals, int64 counters sent as strings, metrics left out when
 zero, errors returned inside an HTTP 200. Failures are scripted through a
-`FaultInjector`, so tests and the demo can replay an incident exactly.
+`FaultInjector`, so tests and the demo can replay an incident exactly: errors
+raised by calls, and mutations of the items a call returns (duplicates, a
+renamed field, an empty answer, a late restatement).
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ import io
 import itertools
 import math
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
@@ -31,11 +33,21 @@ class Always:
     error: BaseException
 
 
-class FaultInjector:
-    """Scripted failures: (api, key) -> errors raised by successive calls, or `Always(error)`."""
+Items = list[dict[str, Any]]
+Mutation = Callable[[Items], Items]
 
-    def __init__(self, script: dict[tuple[str, str], list[BaseException] | Always] | None = None):
+
+class FaultInjector:
+    """Scripted failures: (api, key) -> errors raised by successive calls, or `Always(error)`;
+    and (api, key) -> a mutation of the items every successful call returns."""
+
+    def __init__(
+        self,
+        script: dict[tuple[str, str], list[BaseException] | Always] | None = None,
+        mutations: dict[tuple[str, str], Mutation] | None = None,
+    ):
         self._script = {k: v if isinstance(v, Always) else list(v) for k, v in (script or {}).items()}
+        self._mutations = dict(mutations or {})
         self.calls: Counter = Counter()
 
     def check(self, api: str, key: str) -> None:
@@ -45,6 +57,85 @@ class FaultInjector:
             raise planned.error
         if planned:
             raise planned.pop(0)
+
+    def mutate(self, api: str, key: str, items: Items) -> Items:
+        mutation = self._mutations.get((api, key))
+        return mutation([dict(i) for i in items]) if mutation else items
+
+
+def duplicated(count: int = 3) -> Mutation:
+    """The first `count` items sent again, as overlapping pages do."""
+    return lambda items: items + [dict(i) for i in items[:count]]
+
+
+def conflicting_duplicate(field_path: str) -> Mutation:
+    """The first item sent again with another value in `field_path`: two versions of one record."""
+
+    def mutate(items: Items) -> Items:
+        if not items:
+            return items
+        copy = _set(items[0], field_path, lambda v: str(int(float(v)) + 1))
+        return [*items, copy]
+
+    return mutate
+
+
+def renamed(field_path: str, new_name: str) -> Mutation:
+    """A field renamed in every item, e.g. `metrics.spend` -> `metrics.cost`."""
+
+    def mutate(items: Items) -> Items:
+        out = []
+        for item in items:
+            item = _copy(item)
+            *parents, leaf = field_path.split(".")
+            node = item
+            for key in parents:
+                node = node[key]
+            if leaf in node:
+                node[new_name] = node.pop(leaf)
+            out.append(item)
+        return out
+
+    return mutate
+
+
+def added(field_name: str, value: Any) -> Mutation:
+    """A new top-level field in every item: additive drift."""
+    return lambda items: [{**i, field_name: value} for i in items]
+
+
+def emptied() -> Mutation:
+    """A successful answer with no items."""
+    return lambda items: []
+
+
+def restated(day: date, field_path: str, factor: float) -> Mutation:
+    """The items of `day` with `field_path` multiplied: a late correction by the platform."""
+
+    def mutate(items: Items) -> Items:
+        out = []
+        for item in items:
+            when = item.get("date_start") or item.get("segments", {}).get("date")
+            if when == day.isoformat():
+                item = _set(item, field_path, lambda v: f"{float(v) * factor:.2f}")
+            out.append(item)
+        return out
+
+    return mutate
+
+
+def _copy(item: dict[str, Any]) -> dict[str, Any]:
+    return {k: _copy(v) if isinstance(v, dict) else v for k, v in item.items()}
+
+
+def _set(item: dict[str, Any], field_path: str, change: Callable[[Any], Any]) -> dict[str, Any]:
+    item = _copy(item)
+    *parents, leaf = field_path.split(".")
+    node = item
+    for key in parents:
+        node = node[key]
+    node[leaf] = change(node[leaf])
+    return item
 
 
 class _FakeApi:
@@ -98,6 +189,7 @@ class GoogleAdsApi(_FakeApi):
                     "metrics": {k: v for k, v in metrics.items() if float(v) != 0},
                 }
             )
+        results = self.faults.mutate(self.platform, customer_id, results)
         offset = int(page_token or 0)
         response: dict[str, Any] = {"results": results[offset : offset + self.page_size]}
         if offset + self.page_size < len(results):
@@ -143,7 +235,7 @@ class MetaApi(_FakeApi):
                 }
             )
         run_id = str(next(self._ids))
-        self._jobs[run_id] = {"rows": rows, "polls": 0}
+        self._jobs[run_id] = {"rows": self.faults.mutate(self.platform, account_id, rows), "polls": 0}
         return run_id
 
     def job_status(self, run_id: str) -> dict:
@@ -193,6 +285,7 @@ class TikTokApi(_FakeApi):
                 advertiser_id, date.fromisoformat(start_date), date.fromisoformat(end_date)
             )
         ]
+        rows = self.faults.mutate(self.platform, advertiser_id, rows)
         total_page = max(1, math.ceil(len(rows) / self.page_size))
         chunk = rows[(page - 1) * self.page_size : page * self.page_size]
         return {

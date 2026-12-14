@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 from typing import Any
 
 from adtech.collectors.base import AccountCollector
-from adtech.errors import PlatformError
+from adtech.collectors.contract import Contract, PageGuard
+from adtech.errors import FailureClass, PlatformError
 from adtech.registry import Account
 
 SCHEMA = {
@@ -17,18 +19,39 @@ SCHEMA = {
     "currency": "VARCHAR",
     "impressions": "BIGINT",
     "clicks": "BIGINT",
-    "spend": "DOUBLE",
+    "spend": "DECIMAL(18,6)",
     "conversions": "BIGINT",
 }
-# Rate limit and internal errors; 40001 (no permission) and the rest are permanent.
-TRANSIENT_CODES = {40100, 50000, 50002}
+# Error codes inside the 200: 40100 is the rate limit, 5000x internal errors, 40001/40002/40105
+# missing permission or an invalid token; the rest are permanent request errors.
+RATE_LIMIT_CODES = {40100}
+TRANSIENT_CODES = {50000, 50002}
+AUTH_CODES = {40001, 40002, 40105}
+CONTRACT = Contract(
+    "tiktok",
+    required=frozenset(
+        {
+            "dimensions.campaign_id",
+            "dimensions.stat_time_day",
+            *(f"metrics.{m}" for m in ("campaign_name", "currency", "spend", "impressions", "clicks", "conversion")),
+        }
+    ),
+)
 
 
 def check_response(body: dict[str, Any]) -> dict[str, Any]:
     """Errors arrive as HTTP 200 with a non-zero `code`, so the status line says nothing."""
     code = body.get("code", "no code")
     if code != 0:
-        raise PlatformError("tiktok", code, body.get("message", ""), transient=code in TRANSIENT_CODES)
+        if code in RATE_LIMIT_CODES:
+            kind = FailureClass.RATE_LIMIT
+        elif code in TRANSIENT_CODES:
+            kind = FailureClass.TRANSIENT
+        elif code in AUTH_CODES:
+            kind = FailureClass.AUTH
+        else:
+            kind = FailureClass.CONFIG
+        raise PlatformError("tiktok", code, body.get("message", ""), kind=kind)
     return body["data"]
 
 
@@ -40,10 +63,10 @@ def parse_row(item: dict[str, Any], account_id: str) -> dict[str, Any]:
         "campaign_id": dims["campaign_id"],
         "campaign_name": metrics["campaign_name"],
         "currency": metrics["currency"],
-        "impressions": int(metrics.get("impressions", 0)),
-        "clicks": int(metrics.get("clicks", 0)),
-        "spend": float(metrics.get("spend", 0)),
-        "conversions": int(metrics.get("conversion", 0)),
+        "impressions": int(metrics["impressions"]),
+        "clicks": int(metrics["clicks"]),
+        "spend": Decimal(metrics["spend"]),
+        "conversions": int(metrics["conversion"]),
     }
 
 
@@ -53,12 +76,14 @@ class TikTokCollector(AccountCollector):
     schema = SCHEMA
 
     def fetch_account(self, account: Account, start: date, end: date) -> list[dict[str, Any]]:
-        rows, page = [], 1
+        rows, page, guard = [], 1, PageGuard(self.name)
         while True:
             data = check_response(
                 self.api.integrated_report(account.account_id, start.isoformat(), end.isoformat(), page=page)
             )
+            self.check_contract(CONTRACT, data["list"])
             rows += [parse_row(item, account.account_id) for item in data["list"]]
             if page >= data["page_info"]["total_page"]:
                 return rows
             page += 1
+            guard.next(page)

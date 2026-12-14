@@ -33,7 +33,7 @@ from pathlib import Path
 
 from adtech.logging_setup import bound
 from adtech.monitoring.runlog import BUILD_LOG, RUN_LOG, record_build
-from adtech.warehouse import Warehouse
+from adtech.warehouse import BaseWarehouse
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +59,9 @@ class Model:
     # Columns that identify a row; checked unique before publishing, and the MERGE key.
     unique_key: tuple[str, ...] = ()
     incremental: Incremental | None = None
+    # BigQuery table layout; an incremental model is partitioned by date so its MERGE prunes partitions.
+    partition_by: str | None = None
+    cluster_by: tuple[str, ...] = ()
 
     @property
     def layer(self) -> str:
@@ -91,6 +94,8 @@ MODELS: tuple[Model, ...] = (
         unique_key=("date", "platform", "account_id", "campaign_id"),
         # FX is rewritten 7 days back, so a corrected fixing reaches a week of spend.
         incremental=Incremental(7, ("google_ads", "meta", "tiktok", "dv360", "fx_rates")),
+        partition_by="date",
+        cluster_by=("advertiser_id", "platform", "plan_line_id"),
     ),
     Model(
         "silver_conversions_daily",
@@ -98,6 +103,8 @@ MODELS: tuple[Model, ...] = (
         checks=(("every advertiser is in the registry", "advertiser_id IS NULL"),),
         unique_key=("date", "account_id", "campaign"),
         incremental=Incremental(7, ("cm360",)),
+        partition_by="date",
+        cluster_by=("advertiser_id", "account_id"),
     ),
     Model(
         "gold_plan_line_daily",
@@ -184,7 +191,7 @@ def with_upstream(names: Iterable[str], models: Sequence[Model] = MODELS) -> lis
     return [m for m in models if m.name in wanted]
 
 
-def incremental_since(wh: Warehouse, model: Model, as_of: date) -> date | None:
+def incremental_since(wh: BaseWarehouse, model: Model, as_of: date) -> date | None:
     """First date to recompute, or None when the model has to be rebuilt whole."""
     spec = model.incremental
     if spec is None or not wh.table_exists(model.name) or not wh.table_exists(RUN_LOG):
@@ -213,19 +220,12 @@ def incremental_since(wh: Warehouse, model: Model, as_of: date) -> date | None:
     return min(since, earliest) if earliest else since
 
 
-def inputs_fingerprint(wh: Warehouse, model: Model) -> str | None:
+def inputs_fingerprint(wh: BaseWarehouse, model: Model) -> str | None:
     """A hash of the model's config_* tables, which change without any collector run."""
     tables = sorted(s for s in model.sources if s.startswith("config_") and wh.table_exists(s))
     if not tables:
         return None
-    parts = [
-        wh.scalar(
-            f"SELECT md5(string_agg(CAST(t AS VARCHAR), '|' ORDER BY CAST(t AS VARCHAR))) "
-            f"FROM (SELECT * EXCLUDE (_loaded_at) FROM {table}) AS t"
-        )
-        for table in tables
-    ]
-    return "/".join(str(p) for p in parts)
+    return "/".join(str(wh.fingerprint(table)) for table in tables)
 
 
 def merge_sql(model: Model, target: str, staging: str, columns: Sequence[str], since: date) -> str:
@@ -243,7 +243,7 @@ def merge_sql(model: Model, target: str, staging: str, columns: Sequence[str], s
     )
 
 
-def check(wh: Warehouse, model: Model, staging: str) -> None:
+def check(wh: BaseWarehouse, model: Model, staging: str) -> None:
     if not model.allow_empty and wh.row_count(staging) == 0:
         raise ModelFailed("built empty")
     if model.unique_key:
@@ -258,7 +258,7 @@ def check(wh: Warehouse, model: Model, staging: str) -> None:
 
 
 def build(
-    wh: Warehouse,
+    wh: BaseWarehouse,
     as_of: date,
     *,
     only: Iterable[str] | None = None,
@@ -285,31 +285,8 @@ def build(
     log_rows = []
     with bound(run_id=summary.run_id):
         for model in selected:
-            staging = f"_stg_{model.name}"
-            since = None if full_refresh else incremental_since(wh, model, as_of)
-            try:
-                wh.execute(f"CREATE OR REPLACE TABLE {staging} AS\n{sql(model, as_of, since or FULL_HISTORY)}")
-                check(wh, model, staging)
-                rows = wh.row_count(staging)
-                if since is None:
-                    wh.swap(model.name, staging)
-                else:
-                    columns = list(wh.columns(staging))
-                    if list(wh.columns(model.name)) != columns:
-                        raise ModelFailed("the model's columns changed; rebuild it with full_refresh")
-                    with wh.transaction():
-                        wh.execute(merge_sql(model, model.name, staging, columns, since))
-                        wh.execute(f"DROP TABLE {staging}")
-                    summary.since[model.name] = since
-                summary.built.append(model.name)
-                log_rows.append(
-                    _log_row(summary.run_id, as_of, model.name, "built", rows, None, inputs_fingerprint(wh, model))
-                )
-            except Exception as exc:
-                wh.execute(f"DROP TABLE IF EXISTS {staging}")
-                summary.failed[model.name] = exc
-                log.error("%s failed: %s", model.name, exc, extra={"event": "model_failed", "model": model.name})
-                log_rows.append(_log_row(summary.run_id, as_of, model.name, "failed", 0, str(exc)[:500]))
+            with wh.labelled(model=model.name):
+                log_rows.append(_build_model(wh, model, as_of, summary, sql=sql, full_refresh=full_refresh))
 
         record_build(wh, log_rows, loaded_at=built_at)
         if summary.failed:
@@ -319,6 +296,48 @@ def build(
         else:
             log.info(summary.line())
     return summary
+
+
+def _build_model(
+    wh: BaseWarehouse, model: Model, as_of: date, summary: BuildSummary, *, sql: Callable[..., str], full_refresh: bool
+) -> dict:
+    staging = f"_stg_{model.name}"
+    since = None if full_refresh else incremental_since(wh, model, as_of)
+    try:
+        wh.create_table_as(
+            staging,
+            sql(model, as_of, since or FULL_HISTORY),
+            partition_by=model.partition_by,
+            cluster_by=model.cluster_by,
+        )
+        check(wh, model, staging)
+        rows = wh.row_count(staging)
+        if since is None:
+            wh.swap(model.name, staging)
+        else:
+            columns = list(wh.columns(staging))
+            if list(wh.columns(model.name)) != columns:
+                raise ModelFailed("the model's columns changed; rebuild it with full_refresh")
+            with wh.transaction():
+                wh.execute(merge_sql(model, model.name, staging, columns, since))
+            # Outside the transaction: BigQuery allows no DDL inside one.
+            _drop_staging(wh, staging)
+            summary.since[model.name] = since
+        summary.built.append(model.name)
+        return _log_row(summary.run_id, as_of, model.name, "built", rows, None, inputs_fingerprint(wh, model))
+    except Exception as exc:
+        _drop_staging(wh, staging)
+        summary.failed[model.name] = exc
+        log.error("%s failed: %s", model.name, exc, extra={"event": "model_failed", "model": model.name})
+        return _log_row(summary.run_id, as_of, model.name, "failed", 0, str(exc)[:500])
+
+
+def _drop_staging(wh: BaseWarehouse, staging: str) -> None:
+    # A leftover staging table is replaced by the next build; a failed drop must not stop the others.
+    try:
+        wh.execute(f"DROP TABLE IF EXISTS {staging}")
+    except Exception:
+        log.warning("could not drop %s", staging, exc_info=True)
 
 
 def _log_row(

@@ -33,7 +33,7 @@ from adtech.context import NORMAL, RETRY, days_between
 from adtech.monitoring.freshness import CHECKS, FreshnessCheck, lagging_tables
 from adtech.monitoring.runlog import BUILD_LOG, RUN_LOG, unresolved_accounts
 from adtech.registry import active_accounts
-from adtech.warehouse import Warehouse
+from adtech.warehouse import BaseWarehouse
 
 log = logging.getLogger(__name__)
 
@@ -87,7 +87,7 @@ class MemorySink:
         self.alerts.append(alert)
 
 
-def stale_accounts(wh: Warehouse, today: date) -> dict[str, set[str]]:
+def stale_accounts(wh: BaseWarehouse, today: date) -> dict[str, set[str]]:
     """Active accounts that no run of `today` rewrote. Meaningful after the retry run.
 
     A deactivated account's old rows stay in the window for days and no run refetches them, so
@@ -104,7 +104,7 @@ def stale_accounts(wh: Warehouse, today: date) -> dict[str, set[str]]:
     return stale
 
 
-def silent_accounts(wh: Warehouse, today: date, *, lookback: int = 14) -> dict[str, dict[str, date]]:
+def silent_accounts(wh: BaseWarehouse, today: date, *, lookback: int = 14) -> dict[str, dict[str, date]]:
     """Active accounts with rows in the `lookback` days before the window and none in it.
 
     The empty-answer hold compares a response with the rows the window holds; once an account has
@@ -116,17 +116,17 @@ def silent_accounts(wh: Warehouse, today: date, *, lookback: int = 14) -> dict[s
         if not wh.table_exists(table):
             continue
         start = today - timedelta(days=window)
-        rows = wh.con.execute(
-            f"SELECT account_id, MAX(date) FROM {table} WHERE date >= ? GROUP BY 1 HAVING MAX(date) < ?",
+        rows = wh.query(
+            f"SELECT account_id, MAX(date) AS last FROM {table} WHERE date >= ? GROUP BY 1 HAVING MAX(date) < ?",
             [start - timedelta(days=lookback), start],
-        ).fetchall()
+        )
         active = {a.account_id for a in active_accounts(wh, platform)}
-        if quiet := {account: last for account, last in rows if account in active}:
+        if quiet := {r["account_id"]: r["last"] for r in rows if r["account_id"] in active}:
             silent[platform] = quiet
     return silent
 
 
-def missed_runs(wh: Warehouse, start: date, end: date) -> list[tuple[date, str, str]]:
+def missed_runs(wh: BaseWarehouse, start: date, end: date) -> list[tuple[date, str, str]]:
     """(day, collector, mode) the scheduler should have started and the run log has no trace of."""
     if not wh.table_exists(RUN_LOG):
         return [(day, c, mode) for day in days_between(start, end) for mode, cs in EXPECTED_RUNS.items() for c in cs]
@@ -159,7 +159,7 @@ class VolumeDrop:
 
 
 def volume_drops(
-    wh: Warehouse, today: date, tables: Iterable[str] | None = None, *, lookback: int = 14, min_ratio: float = 0.5
+    wh: BaseWarehouse, today: date, tables: Iterable[str] | None = None, *, lookback: int = 14, min_ratio: float = 0.5
 ) -> list[VolumeDrop]:
     """Yesterday's row count against the median of the `lookback` days before it.
 
@@ -187,7 +187,7 @@ def volume_drops(
     return drops
 
 
-def failed_builds(wh: Warehouse, as_of: date) -> list[dict[str, str]]:
+def failed_builds(wh: BaseWarehouse, as_of: date) -> list[dict[str, str]]:
     """Models whose last build of the day failed and so kept an older table."""
     if not wh.table_exists(BUILD_LOG):
         return []
@@ -200,7 +200,7 @@ def failed_builds(wh: Warehouse, as_of: date) -> list[dict[str, str]]:
 
 
 def health_check(
-    wh: Warehouse, today: date, *, checks: Sequence[FreshnessCheck] = CHECKS, missed_days: int = 7
+    wh: BaseWarehouse, today: date, *, checks: Sequence[FreshnessCheck] = CHECKS, missed_days: int = 7
 ) -> list[Alert]:
     alerts = [Alert(ERROR, "freshness", lag.table, lag.line()) for lag in lagging_tables(wh, today, checks)]
     for platform, keys in sorted(stale_accounts(wh, today).items()):
@@ -213,7 +213,8 @@ def health_check(
     if wh.table_exists(RUN_LOG):
         # Only from the first day the run log has, so a fresh warehouse is not a week of missed runs.
         first = wh.scalar(f"SELECT MIN(run_date) FROM {RUN_LOG}")
-        since = max(since, first)
+        # An empty run log (Terraform creates ops.run_log before any run) counts from today.
+        since = max(since, first if first is not None else today)
         for day, collector, mode in missed_runs(wh, since, today):
             alerts.append(Alert(ERROR, "missed_run", collector, f"no {mode} run on {day}"))
     for platform, quiet in sorted(silent_accounts(wh, today).items()):

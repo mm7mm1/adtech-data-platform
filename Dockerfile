@@ -5,7 +5,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY adtech ./adtech
-RUN pip install --no-cache-dir . && useradd --create-home --uid 10001 runner
+# The jobs write to BigQuery (ADTECH_WAREHOUSE=bigquery, set by infra/terraform), so the image carries its client.
+RUN pip install --no-cache-dir '.[bigquery]' && useradd --create-home --uid 10001 runner
 
 USER runner
 WORKDIR /home/runner

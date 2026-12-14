@@ -22,7 +22,7 @@ from adtech.registry import ACCOUNTS_TABLE, write_accounts
 from adtech.sources.fake_apis import FaultInjector, Platforms
 from adtech.sources.synthetic import World
 from adtech.transform.runner import BuildSummary, build
-from adtech.warehouse import Warehouse
+from adtech.warehouse import BaseWarehouse
 
 log = logging.getLogger(__name__)
 
@@ -66,7 +66,7 @@ def run_collector(
     """
     summary: RunSummary | None = None
     error: BaseException | None = None
-    with bound(run_id=ctx.run_id, collector=collector.name):
+    with bound(run_id=ctx.run_id, collector=collector.name), collector.wh.labelled(model=collector.name):
         try:
             summary = collector.run(ctx, **kwargs)
         except Exception as exc:
@@ -106,7 +106,7 @@ def collect(collectors: list[Collector], ctx: RunContext) -> CollectResult:
 
 
 def backfill(
-    wh: Warehouse,
+    wh: BaseWarehouse,
     collector: AccountCollector,
     start: date,
     end: date,
@@ -139,7 +139,7 @@ def backfill(
     return result
 
 
-def ensure_registry(wh: Warehouse, world: World, ctx: RunContext) -> None:
+def ensure_registry(wh: BaseWarehouse, world: World, ctx: RunContext) -> None:
     if not wh.table_exists(ACCOUNTS_TABLE):
         write_accounts(wh, world.registry_rows(), loaded_at=ctx.loaded_at)
 
@@ -162,7 +162,7 @@ def incident(world: World) -> FaultInjector:
 
 
 def run_day(
-    wh: Warehouse,
+    wh: BaseWarehouse,
     world: World,
     day: date,
     *,
@@ -183,7 +183,7 @@ def run_day(
 
 
 def simulate(
-    wh: Warehouse,
+    wh: BaseWarehouse,
     world: World,
     *,
     today: date,

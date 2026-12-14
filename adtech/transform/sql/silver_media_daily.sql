@@ -5,25 +5,30 @@
 -- Money is stored as DECIMAL(18,6) (BigQuery: NUMERIC) through silver and gold and
 -- rounded only where people read it, so totals add up across models. DuckDB divides
 -- DECIMAL by DECIMAL in DOUBLE before the cast back; BigQuery keeps NUMERIC throughout.
+-- {since} is the first date an incremental build recomputes; a full build passes 1970-01-01. It
+-- filters each bronze read, so BigQuery prunes the partitions of every source table.
 WITH platform_rows AS (
     SELECT date, 'google_ads' AS platform, account_id, campaign_id, campaign_name,
            currency, impressions, clicks, cost, CAST(conversions AS BIGINT) AS platform_conversions
     FROM bronze_google_ads_campaign_daily
+    WHERE date >= {since}
     UNION ALL
     SELECT date, 'meta', account_id, campaign_id, campaign_name,
            currency, impressions, clicks, spend, purchases
     FROM bronze_meta_campaign_daily
+    WHERE date >= {since}
     UNION ALL
     SELECT date, 'tiktok', account_id, campaign_id, campaign_name,
            currency, impressions, clicks, spend, conversions
     FROM bronze_tiktok_campaign_daily
+    WHERE date >= {since}
     UNION ALL
     -- DV360 has no conversions of its own; the ad server counts them.
     SELECT date, 'dv360', account_id, insertion_order_id, insertion_order,
            currency, impressions, clicks, revenue, NULL
     FROM bronze_dv360_io_daily
+    WHERE date >= {since}
 )
--- {since} is the first date an incremental build recomputes; a full build passes 1970-01-01.
 SELECT
     p.date,
     p.platform,
@@ -45,4 +50,3 @@ LEFT JOIN config_platform_accounts AS a
     ON a.platform = p.platform AND a.account_id = p.account_id
 LEFT JOIN silver_fx_rates AS fx
     ON fx.date = p.date AND fx.currency = p.currency
-WHERE p.date >= {since}

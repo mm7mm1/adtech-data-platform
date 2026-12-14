@@ -9,6 +9,10 @@ adtech build --tables gold_pacing
 adtech health                     # the watchdog: freshness, stale accounts, missed runs, volume, failed builds
 adtech status                     # today's run log: every collector and account, with failure classes
 adtech report
+adtech seed-registry              # write the synthetic account registry, if the warehouse has none
+
+collect, backfill, build, health, status, freshness, report and seed-registry run on DuckDB (--db)
+or on BigQuery (--warehouse bigquery --project ..., or ADTECH_WAREHOUSE=bigquery and ADTECH_BQ_PROJECT).
 """
 
 from __future__ import annotations
@@ -30,15 +34,22 @@ from adtech.monitoring.freshness import lagging_tables
 from adtech.monitoring.health import ERROR, LogSink, health_check
 from adtech.monitoring.runlog import RUN_LOG
 from adtech.pipeline import backfill, collect, ensure_registry, no_sleep, simulate
+from adtech.registry import ACCOUNTS_TABLE, write_accounts
 from adtech.sources.fake_apis import Platforms
 from adtech.sources.synthetic import World
 from adtech.transform.runner import build
-from adtech.warehouse import Warehouse
+from adtech.warehouse import BaseWarehouse, Warehouse
 
 # The synthetic world runs September to December 2026; this day is mid-flight for most lines.
 DEMO_TODAY = date(2026, 12, 1)
 # The migration demo reconciles the two weeks before this day.
 MIGRATION_TODAY = date(2026, 11, 15)
+
+DUCKDB, BIGQUERY = "duckdb", "bigquery"
+# Replays and demos build whole warehouses from scratch: thousands of jobs on BigQuery, so local only.
+LOCAL_ONLY = {"demo", "scenarios", "migration-demo"}
+# The `step` label of BigQuery jobs, which sql/bigquery/monitoring/cost_by_step.sql groups by.
+STEPS = {"collect": "collector", "backfill": "collector", "build": "build", "health": "watchdog"}
 
 
 def default_today(command: str) -> date:
@@ -47,6 +58,20 @@ def default_today(command: str) -> date:
     if command == "migration-demo":
         return MIGRATION_TODAY
     return date.today() if os.environ.get("ADTECH_CLOCK") == "system" else DEMO_TODAY
+
+
+def open_warehouse(args) -> BaseWarehouse:
+    """The warehouse the command runs on: a DuckDB file, or BigQuery with --warehouse bigquery."""
+    if args.warehouse == DUCKDB:
+        return Warehouse(args.db)
+    from adtech.bigquery import BigQueryWarehouse  # the client library is an optional dependency
+
+    return BigQueryWarehouse(
+        args.project,
+        location=args.location,
+        maximum_bytes_billed=args.max_bytes_billed,
+        labels={"step": STEPS.get(args.command, args.command)},
+    )
 
 
 def _table(rows: list[dict[str, Any]], columns: list[tuple[str, str, str]]) -> str:
@@ -61,7 +86,7 @@ def _table(rows: list[dict[str, Any]], columns: list[tuple[str, str, str]]) -> s
     return "\n".join([fmt([t for _, t, _ in columns]), fmt(["-" * w for w in widths]), *map(fmt, cells)])
 
 
-def print_report(wh: Warehouse, today: date, out=None) -> None:
+def print_report(wh: BaseWarehouse, today: date, out=None) -> None:
     out = out or sys.stdout
     layers: Counter = Counter()
     row_counts: Counter = Counter()
@@ -160,10 +185,13 @@ def cmd_demo(args) -> int:
 
 
 def cmd_collect(args) -> int:
-    wh = Warehouse(args.db)
+    wh = open_warehouse(args)
     world = World(seed=args.seed, n_advertisers=args.advertisers)
     ctx = RunContext(args.today, args.mode, accept_empty=frozenset(args.accept_empty or ()))
-    ensure_registry(wh, world, ctx)
+    if args.warehouse == DUCKDB:
+        # On BigQuery the registry belongs to the people who edit it (and the collectors may only
+        # read the config dataset); `seed-registry` writes the synthetic one once.
+        ensure_registry(wh, world, ctx)
     collectors = build_collectors(wh, Platforms.fake(world, args.today), sleep=no_sleep)
     if args.only:
         collectors = [c for c in collectors if c.name in args.only]
@@ -171,9 +199,10 @@ def cmd_collect(args) -> int:
 
 
 def cmd_backfill(args) -> int:
-    wh = Warehouse(args.db)
+    wh = open_warehouse(args)
     world = World(seed=args.seed, n_advertisers=args.advertisers)
-    ensure_registry(wh, world, RunContext(args.today))
+    if args.warehouse == DUCKDB:
+        ensure_registry(wh, world, RunContext(args.today))
     collectors = {
         c.name: c
         for c in build_collectors(wh, Platforms.fake(world, args.today), sleep=no_sleep)
@@ -197,11 +226,11 @@ def cmd_backfill(args) -> int:
 
 
 def cmd_build(args) -> int:
-    return 0 if build(Warehouse(args.db), args.today, only=args.tables, full_refresh=args.full_refresh).ok else 1
+    return 0 if build(open_warehouse(args), args.today, only=args.tables, full_refresh=args.full_refresh).ok else 1
 
 
 def cmd_health(args) -> int:
-    alerts = health_check(Warehouse(args.db), args.today)
+    alerts = health_check(open_warehouse(args), args.today)
     sink = LogSink()
     for alert in alerts:
         sink.emit(alert)
@@ -211,17 +240,19 @@ def cmd_health(args) -> int:
 
 
 def cmd_status(args) -> int:
-    wh = Warehouse(args.db)
+    wh = open_warehouse(args)
     if not wh.table_exists(RUN_LOG):
         print("no run log in this warehouse", file=sys.stderr)
         return 1
     rows = wh.query(
-        f"SELECT strftime(_loaded_at, '%H:%M') AS at, mode, collector, COALESCE(account_id, '(run)') AS account, "
+        f"SELECT _loaded_at AS at, mode, collector, COALESCE(account_id, '(run)') AS account, "
         f"status, COALESCE(failure_class, '') AS failure_class, COALESCE(CAST(attempts AS VARCHAR), '') AS attempts, "
         f"rows, duplicates_dropped AS dupes, COALESCE(drift, '') AS drift FROM {RUN_LOG} WHERE run_date = ? "
         f"AND (account_id IS NULL OR status <> 'written' OR ?) ORDER BY _loaded_at, collector, account_id NULLS FIRST",
         [args.today, args.all],
     )
+    for row in rows:
+        row["at"] = f"{row['at']:%H:%M}"
     print(f"\nRun log of {args.today}" + ("" if args.all else " (runs, and accounts that were not plainly written)"))
     print(
         _table(
@@ -329,14 +360,26 @@ def cmd_migration_demo(args) -> int:
 
 
 def cmd_freshness(args) -> int:
-    lagging = lagging_tables(Warehouse(args.db), args.today)
+    lagging = lagging_tables(open_warehouse(args), args.today)
     for lag in lagging:
         logging.error("freshness: %s", lag.line())
     return 1 if lagging else 0
 
 
 def cmd_report(args) -> int:
-    print_report(Warehouse(args.db), args.today)
+    print_report(open_warehouse(args), args.today)
+    return 0
+
+
+def cmd_seed_registry(args) -> int:
+    wh = open_warehouse(args)
+    if wh.table_exists(ACCOUNTS_TABLE):
+        print(f"{ACCOUNTS_TABLE} exists; nothing written", file=sys.stderr)
+        return 0
+    world = World(seed=args.seed, n_advertisers=args.advertisers)
+    rows = world.registry_rows()
+    write_accounts(wh, rows, loaded_at=RunContext(args.today).loaded_at)
+    print(f"{ACCOUNTS_TABLE}: {len(rows)} synthetic accounts written")
     return 0
 
 
@@ -352,6 +395,27 @@ def parser() -> argparse.ArgumentParser:
     common.add_argument("--seed", type=int, default=7)
     common.add_argument("--advertisers", type=int, default=5)
     common.add_argument("--json-logs", action="store_true", help="log JSON lines with a severity field")
+    env = os.environ.get
+    common.add_argument(
+        "--warehouse",
+        choices=[DUCKDB, BIGQUERY],
+        default=env("ADTECH_WAREHOUSE", DUCKDB),
+        help="where the data lives (default: $ADTECH_WAREHOUSE, else %(default)s)",
+    )
+    common.add_argument(
+        "--project",
+        default=env("ADTECH_BQ_PROJECT") or env("GOOGLE_CLOUD_PROJECT"),
+        help="BigQuery project (default: $ADTECH_BQ_PROJECT, else $GOOGLE_CLOUD_PROJECT)",
+    )
+    common.add_argument(
+        "--location", default=env("ADTECH_BQ_LOCATION", "US"), help="BigQuery location (default: %(default)s)"
+    )
+    common.add_argument(
+        "--max-bytes-billed",
+        type=int,
+        default=int(env("ADTECH_BQ_MAX_BYTES_BILLED", str(10 * 1024**3))),
+        help="cap per BigQuery query job; a query that would bill more fails (default: %(default)s)",
+    )
 
     p = argparse.ArgumentParser(prog="adtech", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="command", required=True)
@@ -396,6 +460,9 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser("report", parents=[common], help="print pacing and data-quality summary").set_defaults(
         func=cmd_report
     )
+    sub.add_parser(
+        "seed-registry", parents=[common], help="write the synthetic account registry if there is none"
+    ).set_defaults(func=cmd_seed_registry)
     return p
 
 
@@ -404,6 +471,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.today is None:
         args.today = default_today(args.command)
     setup_logging(json_lines=args.json_logs)
+    if args.warehouse == BIGQUERY:
+        if args.command in LOCAL_ONLY:
+            print(f"{args.command} runs on DuckDB only", file=sys.stderr)
+            return 2
+        if not args.project:
+            print("--warehouse bigquery needs --project or ADTECH_BQ_PROJECT", file=sys.stderr)
+            return 2
     return args.func(args)
 
 

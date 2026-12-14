@@ -11,7 +11,9 @@ requires-python = ">=3.11"
 dependencies = ["duckdb==2.0.1"]
 
 [project.optional-dependencies]
-dev = ["pytest==9.2.0", "ruff==0.17.7", "mypy==2.4.1", "sqlglot==30.40.0"]
+# The BigQuery warehouse (adtech/bigquery.py): the client library, and sqlglot to translate the pipeline's SQL.
+bigquery = ["google-cloud-bigquery==3.47.2", "sqlglot==30.40.0"]
+dev = ["pytest==9.2.0", "ruff==0.17.7", "mypy==2.4.1", "sqlglot==30.40.0", "google-cloud-bigquery==3.47.2"]
 
 [project.scripts]
 adtech = "adtech.cli:main"

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from adtech.context import NORMAL, RETRY, RunContext
 from adtech.errors import classify
-from adtech.warehouse import LOADED_AT, Warehouse
+from adtech.warehouse import LOADED_AT, BaseWarehouse
 
 if TYPE_CHECKING:  # the collector run loop reads this module, so no runtime import back
     from adtech.collectors.base import RunSummary
@@ -106,34 +106,34 @@ def run_rows(
 
 
 def record_run(
-    wh: Warehouse, ctx: RunContext, collector: str, summary: RunSummary | None, error: BaseException | None
+    wh: BaseWarehouse, ctx: RunContext, collector: str, summary: RunSummary | None, error: BaseException | None
 ) -> None:
     wh.append(RUN_LOG, RUN_LOG_SCHEMA, run_rows(ctx, collector, summary, error), loaded_at=ctx.loaded_at)
 
 
-def record_build(wh: Warehouse, rows: Iterable[dict[str, Any]], *, loaded_at: datetime) -> None:
+def record_build(wh: BaseWarehouse, rows: Iterable[dict[str, Any]], *, loaded_at: datetime) -> None:
     wh.append(BUILD_LOG, BUILD_LOG_SCHEMA, rows, loaded_at=loaded_at)
 
 
-def unresolved_accounts(wh: Warehouse, collector: str, today: date) -> set[str]:
+def unresolved_accounts(wh: BaseWarehouse, collector: str, today: date) -> set[str]:
     """Accounts whose latest scheduled outcome today was not a write: skipped, held or not written.
 
-    `Warehouse.stale_keys` sees only accounts with rows in the window. An account that fails before
+    `BaseWarehouse.stale_keys` sees only accounts with rows in the window. An account that fails before
     its first row lands there (a new account, or one failing for longer than the window) has
     nothing to look stale, so the retry run and the watchdog read this as well.
     """
     if not wh.table_exists(RUN_LOG):
         return set()
-    rows = wh.con.execute(
+    rows = wh.query(
         f"SELECT account_id, status FROM {RUN_LOG} "
         f"WHERE collector = ? AND run_date = ? AND mode IN (?, ?) AND account_id IS NOT NULL "
         f"QUALIFY ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY {LOADED_AT} DESC) = 1",
         [collector, today, NORMAL, RETRY],
-    ).fetchall()
-    return {account for account, status in rows if status not in ("written", "accepted_empty")}
+    )
+    return {r["account_id"] for r in rows if r["status"] not in ("written", "accepted_empty")}
 
 
-def last_written(wh: Warehouse, collector: str, accounts: Iterable[str], *, before: date) -> dict[str, date]:
+def last_written(wh: BaseWarehouse, collector: str, accounts: Iterable[str], *, before: date) -> dict[str, date]:
     """For each account, the last scheduled run day before `before` that wrote its window.
 
     Backfills do not count: they rewrite a chosen range, not the window that day's run owns.
@@ -142,10 +142,10 @@ def last_written(wh: Warehouse, collector: str, accounts: Iterable[str], *, befo
     if not accounts or not wh.table_exists(RUN_LOG):
         return {}
     placeholders = ", ".join(["?"] * len(accounts))
-    rows = wh.con.execute(
-        f"SELECT account_id, MAX(run_date) FROM {RUN_LOG} "
+    rows = wh.query(
+        f"SELECT account_id, MAX(run_date) AS last FROM {RUN_LOG} "
         f"WHERE collector = ? AND mode IN (?, ?) AND status IN ('written', 'accepted_empty') AND run_date < ? "
         f"AND account_id IN ({placeholders}) GROUP BY 1",
         [collector, NORMAL, RETRY, before, *accounts],
-    ).fetchall()
-    return {account: day for account, day in rows}
+    )
+    return {r["account_id"]: r["last"] for r in rows}

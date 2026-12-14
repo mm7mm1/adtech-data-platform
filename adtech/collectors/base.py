@@ -50,7 +50,7 @@ from adtech.errors import (
 )
 from adtech.monitoring.runlog import last_written, unresolved_accounts
 from adtech.registry import Account, active_accounts
-from adtech.warehouse import Schema, Warehouse
+from adtech.warehouse import BaseWarehouse, Schema
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -119,7 +119,7 @@ class Collector(ABC):
 
     def __init__(
         self,
-        warehouse: Warehouse,
+        warehouse: BaseWarehouse,
         api: Any,
         *,
         sleep: Callable[[float], None] = time.sleep,

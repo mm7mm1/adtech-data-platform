@@ -13,12 +13,12 @@ from adtech.collectors.google_ads import GoogleAdsCollector
 from adtech.collectors.media_plan import MediaPlanCollector
 from adtech.collectors.meta import MetaCollector
 from adtech.collectors.tiktok import TikTokCollector
-from adtech.warehouse import Warehouse
+from adtech.warehouse import BaseWarehouse
 
 __all__ = ["AccountCollector", "Collector", "RunSummary", "build_collectors"]
 
 
-def build_collectors(wh: Warehouse, platforms, *, sleep: Callable[[float], None] = time.sleep) -> list[Collector]:
+def build_collectors(wh: BaseWarehouse, platforms, *, sleep: Callable[[float], None] = time.sleep) -> list[Collector]:
     return [
         MediaPlanCollector(wh, platforms.sheets, sleep=sleep),
         FxCollector(wh, platforms.fx, sleep=sleep),

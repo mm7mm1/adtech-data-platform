@@ -1,10 +1,12 @@
 from datetime import date
+from decimal import Decimal
 
 import pytest
 
 from adtech.collectors import cm360, dv360, google_ads, meta, tiktok
 from adtech.collectors.media_plan import PlanError, parse_plan
-from adtech.errors import PlatformError
+from adtech.errors import ContractError, PlatformError
+from adtech.registry import Account
 from adtech.sources.fake_apis import SheetsApi
 
 
@@ -19,7 +21,7 @@ def test_google_ads_converts_micros_and_fills_omitted_metrics():
         "999",
     )
     assert row["date"] == date(2026, 11, 2)
-    assert row["cost"] == pytest.approx(12.345678)
+    assert row["cost"] == Decimal("12.345678")  # exact: micros never pass through a float
     assert row["clicks"] == 0 and row["conversions"] == 0.0
 
 
@@ -55,7 +57,7 @@ def test_meta_row_keeps_the_bare_account_id():
         },
         "555",
     )
-    assert row["account_id"] == "555" and row["spend"] == 4.2 and row["purchases"] == 0
+    assert row["account_id"] == "555" and row["spend"] == Decimal("4.20") and row["purchases"] == 0
 
 
 def test_tiktok_error_inside_a_200_raises_with_its_code():
@@ -82,7 +84,7 @@ def test_tiktok_row_takes_the_date_from_the_timestamp():
         },
         "42",
     )
-    assert row["date"] == date(2026, 11, 2) and row["spend"] == 1.5 and row["conversions"] == 1
+    assert row["date"] == date(2026, 11, 2) and row["spend"] == Decimal("1.50") and row["conversions"] == 1
 
 
 DV360_REPORT = """Date,Advertiser ID,Insertion Order,Insertion Order ID,Advertiser Currency,Impressions,Clicks,Revenue (Adv Currency)
@@ -98,7 +100,7 @@ Date Range:,2026/11/01 to 2026/11/02
 def test_dv360_report_skips_totals_and_footer():
     rows = dv360.parse_report(DV360_REPORT, "7001")
     assert [r["date"] for r in rows] == [date(2026, 11, 1), date(2026, 11, 2)]
-    assert rows[1]["revenue"] == 3.9 and rows[1]["insertion_order_id"] == "88"
+    assert rows[1]["revenue"] == Decimal("3.90") and rows[1]["insertion_order_id"] == "88"
 
 
 def test_dv360_report_without_a_column_is_rejected():
@@ -175,3 +177,43 @@ def test_plan_with_bad_rows_fails_whole_and_names_them():
 def test_plan_without_a_column_is_rejected():
     with pytest.raises(PlanError, match="Budget, USD"):
         parse_plan([[h for h in HEADER if h != "Budget, USD"]])
+
+
+def test_a_truncated_dv360_report_is_rejected():
+    head = DV360_REPORT.split("\n\n")[0]  # data rows only: the footer never arrived
+    with pytest.raises(ContractError, match="truncated"):
+        dv360.parse_report(head.rsplit("\n", 1)[0], "7001")
+
+
+def test_a_truncated_cm360_report_is_rejected():
+    cut = CM360_REPORT.split("Grand Total:")[0]
+    with pytest.raises(ContractError, match="truncated"):
+        cm360.parse_report(cut, "5001")
+
+
+class _PageOneForever:
+    """A TikTok API that ignores `page` and serves page 1 of 3 every time."""
+
+    def integrated_report(self, advertiser_id, start, end, page=1):
+        items = [
+            {
+                "dimensions": {"campaign_id": c, "stat_time_day": "2026-12-01 00:00:00"},
+                "metrics": {
+                    "campaign_name": c,
+                    "currency": "USD",
+                    "spend": "1.00",
+                    "impressions": "10",
+                    "clicks": "1",
+                    "conversion": "0",
+                },
+            }
+            for c in ("c1", "c2")
+        ]
+        return {"code": 0, "data": {"list": items, "page_info": {"total_page": 3, "total_number": 6}}}
+
+
+def test_tiktok_pages_that_never_advance_break_the_contract():
+    collector = tiktok.TikTokCollector(None, _PageOneForever(), sleep=lambda s: None)
+    account = Account("tiktok", "a", "a", "x", "x")
+    with pytest.raises(ContractError, match="page 2 repeats"):
+        collector.fetch_account(account, date(2026, 12, 1), date(2026, 12, 1))

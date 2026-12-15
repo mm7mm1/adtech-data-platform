@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 from typing import Any
 
 from adtech.collectors.base import AccountCollector
+from adtech.collectors.contract import Contract, PageGuard
 from adtech.registry import Account
 
 SCHEMA = {
@@ -16,9 +18,22 @@ SCHEMA = {
     "currency": "VARCHAR",
     "impressions": "BIGINT",
     "clicks": "BIGINT",
-    "cost": "DOUBLE",
+    "cost": "DECIMAL(18,6)",
     "conversions": "DOUBLE",
 }
+
+MICROS = Decimal(1_000_000)
+METRICS = ("impressions", "clicks", "costMicros", "conversions")
+# The query asks for these metrics only, so an unknown key under `metrics` means one we read was
+# renamed: with zero metrics left out, a renamed costMicros would otherwise load as zero cost.
+CONTRACT = Contract(
+    "google_ads",
+    required=frozenset({"customer.currencyCode", "campaign.id", "campaign.name", "segments.date"}),
+    optional=frozenset(
+        {"customer.id", "customer.resourceName", "campaign.resourceName", *(f"metrics.{m}" for m in METRICS)}
+    ),
+    strict=frozenset({"metrics"}),
+)
 
 
 def parse_row(item: dict[str, Any], account_id: str) -> dict[str, Any]:
@@ -32,7 +47,7 @@ def parse_row(item: dict[str, Any], account_id: str) -> dict[str, Any]:
         "currency": item["customer"]["currencyCode"],
         "impressions": int(metrics.get("impressions", 0)),
         "clicks": int(metrics.get("clicks", 0)),
-        "cost": int(metrics.get("costMicros", 0)) / 1_000_000,
+        "cost": Decimal(int(metrics.get("costMicros", 0))) / MICROS,
         "conversions": float(metrics.get("conversions", 0.0)),
     }
 
@@ -43,10 +58,13 @@ class GoogleAdsCollector(AccountCollector):
     schema = SCHEMA
 
     def fetch_account(self, account: Account, start: date, end: date) -> list[dict[str, Any]]:
-        rows, token = [], None
+        rows, token, guard = [], None, PageGuard(self.name)
         while True:
             page = self.api.search(account.account_id, start, end, page_token=token)
-            rows += [parse_row(item, account.account_id) for item in page.get("results", [])]
+            items = page.get("results", [])
+            self.check_contract(CONTRACT, items)
+            rows += [parse_row(item, account.account_id) for item in items]
             token = page.get("nextPageToken")
             if not token:
                 return rows
+            guard.next(token)

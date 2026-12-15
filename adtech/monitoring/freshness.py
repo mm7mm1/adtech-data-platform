@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 
-from adtech.warehouse import Warehouse
+from adtech.warehouse import BaseWarehouse
 
 
 @dataclass(frozen=True)
@@ -46,12 +46,10 @@ CHECKS = (
 )
 
 
-def lagging_tables(wh: Warehouse, today: date, checks=CHECKS) -> list[Lag]:
+def lagging_tables(wh: BaseWarehouse, today: date, checks=CHECKS) -> list[Lag]:
     lagging = []
     for check in checks:
-        last = (
-            wh.scalar(f"SELECT MAX({check.date_column}) FROM {check.table}") if wh.table_exists(check.table) else None
-        )
+        last = wh.max_date(check.table, check.date_column)
         lag = (today - last).days if last else None
         if lag is None or lag > check.max_lag_days:
             lagging.append(Lag(check.table, last, lag, check.max_lag_days))

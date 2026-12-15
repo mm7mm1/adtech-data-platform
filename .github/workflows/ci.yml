@@ -5,12 +5,30 @@ on:
     branches: [main]
   pull_request:
 
+# Read-only token for every job; nothing here writes to the repository or deploys.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # A newer push to a pull request supersedes the older run; runs on main always finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    # pipefail: a failing command before `| tee` must still fail the step.
+    shell: bash -euo pipefail {0}
+
+# Actions are pinned to commit SHAs: a moved tag cannot change what runs here.
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       # The ruff pin lives in the dev extra of pyproject.toml, so local runs and CI use the same version.
@@ -20,9 +38,12 @@ jobs:
 
   typecheck:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       # The package and its dependencies are installed so mypy checks calls against the real duckdb types.
@@ -31,15 +52,94 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       matrix:
         python: ["3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - run: pip install -e '.[dev]'
       - run: pytest
       - name: Demo
-        run: adtech demo --db /tmp/demo.duckdb
+        run: adtech demo --db "$RUNNER_TEMP/demo.duckdb"
+      - name: Failure scenarios
+        run: adtech scenarios
+      - name: Migration demo, clean copy must be ready
+        run: adtech migration-demo --clean --db "$RUNNER_TEMP/clean.duckdb"
+      - name: Migration demo, seeded defects must block the cut-over
+        # Exit code 3 means "not ready"; anything else (0 or a crash) fails the job.
+        run: |
+          code=0
+          adtech migration-demo --db "$RUNNER_TEMP/defects.duckdb" --report "$RUNNER_TEMP/report.json" || code=$?
+          test "$code" -eq 3
+
+  image:
+    # The image every Cloud Run job runs, built for linux/amd64 as Cloud Run needs it. Nothing is
+    # pushed: the run proves the installed package works without the source tree beside it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --platform linux/amd64 -t adtech:ci .
+      - run: test "$(docker run --rm --entrypoint id adtech:ci -u)" = 10001
+      - run: docker run --rm --read-only --tmpfs /tmp adtech:ci scenarios
+      - run: docker run --rm --read-only --tmpfs /tmp adtech:ci demo --db /tmp/demo.duckdb
+
+  terraform:
+    # Syntax and provider-schema checks only: no backend, no credentials, no plan against a project.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.9.8"
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The whole history, so a secret committed and later removed is still found.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+
+  deploy-plan:
+    # Which deployable units this change would redeploy. Printed only: nothing deploys from CI.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Affected units
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff --name-only "$BASE_SHA"...HEAD > "$RUNNER_TEMP/changed.txt"
+          python -m adtech.devtools.affected $(cat "$RUNNER_TEMP/changed.txt") | tee -a "$GITHUB_STEP_SUMMARY"

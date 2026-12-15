@@ -11,8 +11,9 @@ requires-python = ">=3.11"
 dependencies = ["duckdb==2.0.1"]
 
 [project.optional-dependencies]
-dev = ["pytest==9.2.0", "ruff==0.17.7", "mypy==2.4.1"]
-privacy = ["pypdf==7.3.1", "reportlab==5.1.3", "presidio-analyzer==2.2.366", "spacy==3.8.21"]
+# The BigQuery warehouse (adtech/bigquery.py): the client library, and sqlglot to translate the pipeline's SQL.
+bigquery = ["google-cloud-bigquery==3.47.2", "sqlglot==30.40.0"]
+dev = ["pytest==9.2.0", "ruff==0.17.7", "mypy==2.4.1", "sqlglot==30.40.0", "google-cloud-bigquery==3.47.2"]
 
 [project.scripts]
 adtech = "adtech.cli:main"
@@ -21,12 +22,14 @@ adtech = "adtech.cli:main"
 include = ["adtech*"]
 
 [tool.setuptools.package-data]
-adtech = ["transform/sql/*.sql"]
-"adtech.privacy" = ["data/corpus.json", "data/LICENSE"]
+adtech = ["transform/sql/*.sql", "migration/pairs.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "bigquery_live: runs against real BigQuery and bills the project; skipped unless ADTECH_BQ_LIVE=1 (tests/integration)",
+]
 
 [tool.ruff]
 line-length = 120
@@ -35,6 +38,9 @@ target-version = "py311"
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["adtech"]
+
 [tool.mypy]
 files = ["adtech"]
 python_version = "3.11"
@@ -42,7 +48,3 @@ check_untyped_defs = true
 warn_unused_ignores = true
 warn_redundant_casts = true
 
-[[tool.mypy.overrides]]
-# The privacy extra is optional and not installed in CI, so these imports have nothing to check against there.
-module = ["presidio_analyzer.*", "spacy.*", "pypdf.*", "reportlab.*"]
-ignore_missing_imports = true

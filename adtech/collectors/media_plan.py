@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from adtech.collectors.base import Collector, RunSummary
@@ -21,7 +22,7 @@ SCHEMA = {
     "objective": "VARCHAR",
     "flight_start": "DATE",
     "flight_end": "DATE",
-    "budget_usd": "DOUBLE",
+    "budget_usd": "DECIMAL(18,2)",
     "planned_impressions": "BIGINT",
 }
 # Columns are found by header, not position: planners insert and move columns.
@@ -50,11 +51,14 @@ class PlanError(ValueError):
     pass
 
 
-def _number(text: str) -> float:
+def _number(text: str) -> Decimal:
     cleaned = text.replace(",", "").replace(" ", "").replace(" ", "")
     if not cleaned:
         raise ValueError("empty number")
-    return float(cleaned)
+    try:
+        return Decimal(cleaned)
+    except InvalidOperation:
+        raise ValueError(f"not a number: {text!r}") from None
 
 
 def _date(text: str) -> date:

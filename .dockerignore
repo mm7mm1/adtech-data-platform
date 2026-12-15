@@ -1,0 +1,10 @@
+.git
+.venv
+.github
+**/__pycache__
+*.duckdb
+*.duckdb.wal
+docs
+tests
+infra
+sql

@@ -1,5 +1,7 @@
+-- {since} is the first date an incremental build recomputes; a full build passes 1970-01-01.
 SELECT
     c.date,
+    c.account_id,
     a.advertiser_id,
     a.advertiser_name,
     c.campaign,
@@ -12,4 +14,5 @@ SELECT
 FROM bronze_cm360_conversions_daily AS c
 LEFT JOIN config_platform_accounts AS a
     ON a.platform = 'cm360' AND a.account_id = c.account_id
+WHERE c.date >= {since}
 GROUP BY ALL

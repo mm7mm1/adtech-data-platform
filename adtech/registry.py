@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from adtech.warehouse import Warehouse
+from adtech.warehouse import BaseWarehouse
 
 ACCOUNTS_TABLE = "config_platform_accounts"
 ACCOUNTS_SCHEMA = {
@@ -34,7 +34,7 @@ class Account:
     report_id: str | None = None
 
 
-def active_accounts(wh: Warehouse, platform: str) -> list[Account]:
+def active_accounts(wh: BaseWarehouse, platform: str) -> list[Account]:
     if not wh.table_exists(ACCOUNTS_TABLE):
         return []
     rows = wh.query(
@@ -45,5 +45,5 @@ def active_accounts(wh: Warehouse, platform: str) -> list[Account]:
     return [Account(**row) for row in rows]
 
 
-def write_accounts(wh: Warehouse, rows: list[dict[str, Any]], *, loaded_at: datetime) -> None:
+def write_accounts(wh: BaseWarehouse, rows: list[dict[str, Any]], *, loaded_at: datetime) -> None:
     wh.replace_table(ACCOUNTS_TABLE, ACCOUNTS_SCHEMA, rows, loaded_at=loaded_at)

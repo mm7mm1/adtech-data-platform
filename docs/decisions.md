@@ -47,8 +47,8 @@ window, and the dashboards would show zero spend without any alert.
 failed, or when a normal run got no rows from any account. A media plan with any bad row fails
 whole, with every bad row listed.
 
-**Cost.** A genuinely quiet day with no delivery on any account needs a manual run. It has not
-happened.
+**Cost.** A genuinely quiet day with no delivery on any account needs a manual run. In the
+production system that did not happen.
 
 ## 5. Stage, check and swap every model
 
@@ -96,30 +96,145 @@ suite runs in seconds.
 parsers fail on a missing column instead of loading wrong data, so the run that catches it does
 not write anything bad.
 
-## 9. Keyed pseudonyms instead of redaction
+## 9. Classify every failure, and retry only what a retry can fix
 
-**Context.** A corpus where every name reads `[REDACTED]` loses who wrote to whom and who is
-mentioned again, which is what a model trained on mail needs. A plain hash keeps that, but anyone
-with a staff list can hash it and match the tokens.
+**Context.** A single `transient` flag could not tell an expired token from a renamed field, so
+both produced the same alert and the same runbook guess.
 
-**Decision.** Identifiers become HMAC-SHA256 tokens under a key read from a file, after
-normalization, so formatting variants of one phone number or name share a token. A bare first
-name takes the token of the only header name it matches. The key is never logged; without a key
-file each run gets its own.
+**Decision.** Every failure gets one class: `auth`, `rate_limit`, `transient`, `contract`,
+`suspicious_empty`, `config` or `unknown` (`errors.py`). Only rate limits and transient errors are
+retried: exponential backoff with jitter, a `Retry-After` floor and a 300 s budget per call. The
+class is in the log line, in `ops_run_log` and in the runbook index.
 
-**Cost.** For the key holder the output is still personal data under GDPR. A collision of 48-bit
-tokens merges two identities, with odds of about 0.2% across a million distinct values.
+**Cost.** Each platform's error codes have to be mapped by hand, and an unmapped code is
+`unknown` until someone maps it. A wait that would exceed the budget is not taken, so a long
+`Retry-After` defers the account to the retry run instead of holding the job.
 
-## 10. Split by group, audit without the grouping code
+## 10. Response contracts, and refuse conflicting duplicates
 
-**Context.** A random split of messages puts replies of one thread, broadcast copies and
-notifications on both sides of the split, and the test score measures memory.
+**Context.** A renamed field parsed with `.get(name, 0)` loads zeros that look like a quiet day.
+Two copies of a record with different numbers leave no way to know which one is right.
 
-**Decision.** A thread and its near-duplicates (MinHash and LSH, Jaccard 0.8) form one group. The
-split is a hash of the group, so a group never changes sides when the corpus grows. A separate
-audit compares every cross-split pair exactly and does not reuse LSH, so it also checks that LSH
-missed nothing.
+**Decision.** Each API has a contract: required fields are read directly, so a missing one raises;
+strict objects (metrics) report unknown fields as drift; report headers must contain their
+required columns. Exact duplicates are dropped and counted; a key that arrives twice with different
+values fails that account as a contract error.
 
-**Cost.** Ratios are nominal on a small corpus, and a split that ends up empty fails the run. The
-exact audit is quadratic and runs on a sample at scale.
+**Cost.** A harmless rename upstream stops one source until the parser is updated. That is the
+intended trade: a stopped source alerts, a source loading zeros does not.
 
+## 11. Hold an empty answer over existing rows
+
+**Context.** A successful response with no rows, for days the table already holds, is either a
+paused account or a broken integration (a revoked permission that returns 200 and nothing). The
+window rewrite would delete the window's rows in both cases.
+
+**Decision.** The account is `held` with class `suspicious_empty` and keeps its rows. An operator
+who has confirmed the account really stopped reruns with `--accept-empty <account>`, which clears
+the window and records `accepted_empty`. Rows before the window are never touched.
+
+**Cost.** A genuinely paused account raises an alert until someone confirms it.
+
+## 12. Money is DECIMAL from the parser to gold
+
+**Context.** Float spend summed over months drifts in the last cents, and reconciliation against
+invoices or a legacy system then needs tolerances that hide real differences.
+
+**Decision.** Parsers produce `Decimal` (Google Ads micros are divided exactly); bronze and silver
+store `DECIMAL(18,6)`, FX rates `DECIMAL(18,8)`, the plan budget `DECIMAL(18,2)`. BigQuery's form is
+`NUMERIC`. A test checks that planned plus unmapped spend equals total spend exactly.
+
+**Cost.** Slightly larger storage and slower arithmetic than `FLOAT64`; neither matters at this
+volume.
+
+## 13. Incremental silver from the run log, not from a fixed lookback alone
+
+**Context.** A fixed lookback misses backfills: a corrected month lands in bronze and silver never
+looks that far back.
+
+**Decision.** An incremental model rebuilds from the earlier of its lookback and the earliest window
+any source collector wrote since its last successful build, read from `ops_run_log` and
+`ops_build_log`. It merges in one transaction with a windowed `NOT MATCHED BY SOURCE` delete. A
+change to its `config_*` inputs, fingerprinted in the build log, forces a full rebuild.
+
+**Cost.** The run log becomes part of the build's correctness, not only its observability: a
+lost run-log row means a narrower rebuild. A full refresh is the recovery, and a test checks that
+both produce the same table.
+
+## 14. A run log in the warehouse
+
+**Context.** Logs answer "what happened in this run"; they are poor at "which accounts have been
+skipped three days in a row" or "did the 10:30 run happen at all".
+
+**Decision.** Every collector run appends one row for the run and one per account it tried, with
+the account's status (`written`, `skipped`, `held`, `accepted_empty`, `not_written`), class,
+attempts, rows, dropped duplicates and drift. Every model build appends to `ops_build_log`. The
+watchdog reads both: missed runs, stale accounts, failed builds, volume drops. The retry run reads
+it too, so an account that failed before its first row reached the window is still retried.
+Writing the run log never fails a run.
+
+**Cost.** One more table to retain (400 days in the Terraform reference) and a second source of
+truth next to Cloud Logging.
+
+## 15. Reference infrastructure, validated but not applied
+
+**Context.** The original system ran on GCP; this repository has no project and should not create
+billable resources on its own.
+
+**Decision.** `infra/terraform` describes the datasets, representative tables, bucket, service
+accounts with dataset- and job-level grants, Cloud Run jobs, Scheduler entries, secret containers
+and an alert policy. CI runs `fmt`, `init -backend=false` and `validate`. Secret values never pass
+through Terraform.
+
+**Cost.** Validation proves the configuration is well-formed against the provider schema, not that
+it deploys or that the IAM is sufficient. That needs one apply in a sandbox project.
+
+## 16. The privacy demos live apart from the pipeline
+
+**Context.** Mailbox and document redaction demos sat inside the `adtech` package, with their own
+heavy NLP dependencies, and had nothing to do with paid-media reporting.
+
+**Decision.** They moved first to `privacy-toolkit/`, a separate installable project inside this
+repository, and then, with their history, to a repository of their own (private for now). The
+extraction ran in an isolated clone; this repository's history was not rewritten, so older commits
+here still contain the toolkit.
+
+**Cost.** A reader of this repository's history meets code that no longer lives here; the commit
+that removed it says where it went.
+
+## 17. A scheduled run reaches back over missed runs
+
+**Context.** A date gets its final restatement from the last run whose window covers it. When runs
+are missed, or one account fails for a whole day, the dates whose last rewrite fell in the gap keep
+an early number, and the next run's window has already moved past them. The first version of this
+branch left that to a manual backfill after every missed run.
+
+**Decision.** A scheduled run reads, per account, the last run day that wrote it from
+`ops_run_log` and starts its window `window_days - 1` days before it, if that is earlier than the
+usual start. The reach-back is capped at 14 days beyond the window; past that the run logs
+`catch_up_exceeded` with the backfill command, which the log-based alert picks up. Backfills do not
+count as written runs, and an explicit `window` (a backfill) never reaches back.
+
+**Cost.** The first run after a gap reads more days from each platform. The run log becomes an
+input of the window, so a lost run-log row makes the next run reach back further than needed: more
+reads, not wrong data. The window is one per collector, so it follows the account that was written
+longest ago: one account left failing or held for weeks makes every account of that platform reread
+up to 14 extra days a day, and raises `catch_up_exceeded` daily, until it is fixed, accepted or set
+inactive.
+
+## 18. One pipeline, two warehouses
+
+**Context.** The jobs in `infra/terraform` started with an empty DuckDB file that vanished with the
+container: no history, no run log, nothing for the retry run or the incremental build to read. The
+demo, on the other hand, has to run without credentials.
+
+**Decision.** `BaseWarehouse` is the contract the collectors, the builds and the watchdog use.
+`Warehouse` implements it on DuckDB and `BigQueryWarehouse` on BigQuery, chosen explicitly with
+`--warehouse` or `ADTECH_WAREHOUSE`. On Cloud Run the CLI refuses DuckDB. The models stay written
+once, in DuckDB's dialect, and sqlglot translates them. Both implementations are held to the same
+contract tests, BigQuery through an emulator of its client.
+
+**Cost.** The translation is a dependency to distrust: it silently dropped the scale of
+`DECIMAL(18,6)`, which the emulator caught and an explicit `ROUND` in `silver_media_daily` now
+covers. Another such difference could still surface only on BigQuery, where nothing has run yet
+([limitations](limitations.md#not-verified)).

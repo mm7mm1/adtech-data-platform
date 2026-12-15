@@ -217,4 +217,24 @@ count as written runs, and an explicit `window` (a backfill) never reaches back.
 
 **Cost.** The first run after a gap reads more days from each platform. The run log becomes an
 input of the window, so a lost run-log row makes the next run reach back further than needed: more
-reads, not wrong data.
+reads, not wrong data. The window is one per collector, so it follows the account that was written
+longest ago: one account left failing or held for weeks makes every account of that platform reread
+up to 14 extra days a day, and raises `catch_up_exceeded` daily, until it is fixed, accepted or set
+inactive.
+
+## 18. One pipeline, two warehouses
+
+**Context.** The jobs in `infra/terraform` started with an empty DuckDB file that vanished with the
+container: no history, no run log, nothing for the retry run or the incremental build to read. The
+demo, on the other hand, has to run without credentials.
+
+**Decision.** `BaseWarehouse` is the contract the collectors, the builds and the watchdog use.
+`Warehouse` implements it on DuckDB and `BigQueryWarehouse` on BigQuery, chosen explicitly with
+`--warehouse` or `ADTECH_WAREHOUSE`. On Cloud Run the CLI refuses DuckDB. The models stay written
+once, in DuckDB's dialect, and sqlglot translates them. Both implementations are held to the same
+contract tests, BigQuery through an emulator of its client.
+
+**Cost.** The translation is a dependency to distrust: it silently dropped the scale of
+`DECIMAL(18,6)`, which the emulator caught and an explicit `ROUND` in `silver_media_daily` now
+covers. Another such difference could still surface only on BigQuery, where nothing has run yet
+([limitations](limitations.md#not-verified)).

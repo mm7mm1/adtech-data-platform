@@ -51,7 +51,8 @@ is a public, synthetic reconstruction and must not touch real APIs or create bil
 
 - **Catch-up after missed runs is capped at 14 days.** Beyond that a backfill is needed
   (`catch_up_exceeded` names it). A date read one day later than scheduled can be more mature than
-  an uninterrupted history would have it (CM360 in scenario 10); it is never less mature.
+  an uninterrupted history would have it (CM360 in scenario 10); it is never less mature. The window
+  is shared by a collector's accounts, so one account failing for weeks widens it for all of them.
 - **Incremental builds trust the run log.** The rebuild window comes from `ops_run_log`; a lost
   run-log row narrows it. A change to a model's SQL or columns needs `--full-refresh`.
 - **The run log is best-effort for scheduled runs.** A failure to write it is logged and does not

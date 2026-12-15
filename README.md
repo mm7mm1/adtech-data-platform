@@ -138,10 +138,12 @@ adtech/
   monitoring/      run log, watchdog, freshness
   migration/       legacy simulation, table pairs (pairs.toml), reconciliation, cut-over readiness
   devtools/        affected.py: which deployable units a change reaches
-  warehouse.py     the bronze write contract
+  warehouse.py     the warehouse contract and its DuckDB implementation
+  bigquery.py      the same contract on BigQuery, for the deployed jobs
   pipeline.py      the daily schedule, backfills; cli.py on top of it
   scenarios.py     the ten failure scenarios
 sql/bigquery/      BigQuery DDL, MERGE, publication, reconciliation and monitoring SQL
 infra/terraform/   reference infrastructure, not applied
-tests/             hermetic tests
+tests/             hermetic tests; bigquery_emulator.py runs the BigQuery adapter's jobs on DuckDB
+  integration/     the live BigQuery suite: skipped by default, bills a dev project, never run so far
 ```

@@ -28,11 +28,11 @@ import os
 import sys
 from collections import Counter
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from adtech.collectors import AccountCollector, build_collectors
+from adtech.collectors import AccountCollector, FxCollector, build_collectors
 from adtech.context import NORMAL, RETRY, RunContext
 from adtech.errors import PlatformError
 from adtech.logging_setup import setup_logging
@@ -43,7 +43,7 @@ from adtech.pipeline import backfill, collect, ensure_registry, no_sleep, simula
 from adtech.registry import ACCOUNTS_TABLE, write_accounts
 from adtech.sources.fake_apis import Platforms
 from adtech.sources.synthetic import World
-from adtech.transform.runner import build
+from adtech.transform.runner import FULL_HISTORY, MEDIA_SOURCES, build
 from adtech.warehouse import STAGING_PREFIX, BaseWarehouse, Warehouse
 
 # The synthetic world runs September to December 2026; this day is mid-flight for most lines.
@@ -243,6 +243,15 @@ def cmd_collect(args) -> int:
     return 0 if not collect(collectors, ctx).failed else 1
 
 
+def days_without_rates(wh: BaseWarehouse, start: date, today: date) -> tuple[date, date] | None:
+    """The days from `start` on that lie before the first stored FX rate, or None if there are none."""
+    first = None
+    if wh.table_exists(FxCollector.table):
+        first = wh.scalar(f"SELECT MIN(date) AS first FROM {FxCollector.table} WHERE date >= ?", [FULL_HISTORY])
+    end = (first or today) - timedelta(days=1)
+    return (start, end) if start <= end else None
+
+
 def cmd_backfill(args) -> int:
     wh = open_warehouse(args)
     world = World(seed=args.seed, n_advertisers=args.advertisers)
@@ -251,14 +260,27 @@ def cmd_backfill(args) -> int:
     collectors = {
         c.name: c
         for c in build_collectors(wh, Platforms.fake(world, args.today), sleep=no_sleep)
-        if isinstance(c, AccountCollector)
+        if isinstance(c, (AccountCollector, FxCollector))
     }
     if args.collector not in collectors:
         print(f"--collector must be one of {sorted(collectors)}", file=sys.stderr)
         return 2
+    collector = collectors[args.collector]
+    if isinstance(collector, FxCollector):
+        if args.accounts:
+            print(f"--accounts does not apply to {collector.name}: it has none", file=sys.stderr)
+            return 2
+    elif collector.table in MEDIA_SOURCES and (missing := days_without_rates(wh, args.start, args.today)):
+        # Bronze would take the rows, and then every build of silver_media_daily would fail its USD check.
+        print(
+            f"there are no FX rates for {missing[0]}..{missing[1]}, so spend of those days cannot convert to USD; "
+            f"first run: adtech backfill --collector {FxCollector.name} --start {missing[0]} --end {missing[1]}",
+            file=sys.stderr,
+        )
+        return 2
     result = backfill(
         wh,
-        collectors[args.collector],
+        collector,
         args.start,
         args.end,
         today=args.today,

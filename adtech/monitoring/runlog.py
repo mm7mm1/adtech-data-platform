@@ -145,6 +145,17 @@ def unresolved_accounts(wh: BaseWarehouse, collector: str, today: date) -> set[s
     return {r["account_id"] for r in rows if r["status"] not in ("written", "accepted_empty")}
 
 
+def last_run(wh: BaseWarehouse, collector: str, *, before: date) -> date | None:
+    """The last scheduled run day before `before` that wrote its whole window, for a source without accounts."""
+    if not wh.table_exists(RUN_LOG):
+        return None
+    return wh.scalar(
+        f"SELECT MAX(run_date) AS last FROM {RUN_LOG} "
+        "WHERE collector = ? AND mode IN (?, ?) AND account_id IS NULL AND status = 'succeeded' AND run_date < ?",
+        [collector, NORMAL, RETRY, before],
+    )
+
+
 def last_written(wh: BaseWarehouse, collector: str, accounts: Iterable[str], *, before: date) -> dict[str, date]:
     """For each account, the last scheduled run day before `before` that wrote its window.
 

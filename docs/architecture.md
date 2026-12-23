@@ -73,7 +73,7 @@ model comes after everything it reads and that every incremental model has a uni
 
 | Model | Unique key | Build | Checks besides the unique key |
 |---|---|---|---|
-| `silver_fx_rates` | date, currency | full | a rate on every calendar day, weekends carried forward |
+| `silver_fx_rates` | date, currency | full | a rate on every calendar day from the currency's first one, weekends carried forward |
 | `silver_media_plan` | plan line | full | |
 | `silver_media_daily` | date, platform, account, campaign | incremental, 7-day lookback | spend converts to USD; every account is in the registry; no negative delivery |
 | `silver_conversions_daily` | date, account, campaign | incremental, 7-day lookback | every advertiser is in the registry |

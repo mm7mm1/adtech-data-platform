@@ -60,6 +60,19 @@ def test_weekends_get_a_rate(loaded):
     assert weekend > 0
 
 
+def test_a_currency_that_joins_later_has_no_rate_before_its_first(loaded):
+    first = date(2026, 10, 16)
+    loaded.execute(
+        "INSERT INTO bronze_fx_rates_daily SELECT date, 'GBP', 0.79, _loaded_at FROM bronze_fx_rates_daily "
+        "WHERE currency = 'EUR' AND date >= ?",
+        [first],
+    )
+    summary = build(loaded, TODAY)
+    assert summary.ok, summary.failed
+    assert loaded.scalar("SELECT MIN(date) FROM silver_fx_rates WHERE currency = 'GBP'") == first
+    assert loaded.scalar("SELECT MIN(date) FROM silver_fx_rates WHERE currency = 'EUR'") < first
+
+
 def test_every_build_stages_under_a_name_of_its_own(loaded):
     staged, create = [], loaded.create_table_as
 

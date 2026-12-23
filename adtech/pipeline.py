@@ -12,8 +12,9 @@ import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from typing import Any
 
-from adtech.collectors import AccountCollector, Collector, RunSummary, build_collectors
+from adtech.collectors import AccountCollector, Collector, FxCollector, RunSummary, build_collectors
 from adtech.context import BACKFILL, BUILD_TIMES, RETRY, RunContext
 from adtech.errors import PlatformError, classify
 from adtech.logging_setup import bound
@@ -104,7 +105,7 @@ def collect(collectors: list[Collector], ctx: RunContext) -> CollectResult:
 
 def backfill(
     wh: BaseWarehouse,
-    collector: AccountCollector,
+    collector: AccountCollector | FxCollector,
     start: date,
     end: date,
     *,
@@ -124,12 +125,17 @@ def backfill(
     """
     if not start <= end < today:
         raise ValueError(f"backfill range {start}..{end} must end before {today}")
+    scope: dict[str, Any] = {}
+    if accounts is not None:
+        if not isinstance(collector, AccountCollector):
+            raise ValueError(f"{collector.name} has no accounts to choose from")
+        scope["only"] = accounts
     result = CollectResult()
     chunk_start = start
     while chunk_start <= end:
         chunk_end = min(chunk_start + timedelta(days=chunk_days - 1), end)
         ctx = RunContext(today, BACKFILL, accept_empty=frozenset(accept_empty), clock=clock)
-        summary, error = run_collector(collector, ctx, strict_log=True, window=(chunk_start, chunk_end), only=accounts)
+        summary, error = run_collector(collector, ctx, strict_log=True, window=(chunk_start, chunk_end), **scope)
         if error is not None:
             result.failed[f"{collector.name} {chunk_start}..{chunk_end}"] = error
         elif summary is not None:

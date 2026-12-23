@@ -88,7 +88,7 @@ The guarantees the code keeps, each tested:
 - Errors are classified (auth, rate limit, transient, contract, suspicious empty, config); only rate limits and transient errors are retried, with exponential backoff, jitter and a time budget.
 - A response that breaks its contract (a renamed field, a conflicting duplicate, rows outside the window) fails that account instead of loading zeros.
 - An empty answer (accounts or FX rates) over rows the table already holds is held, not written, until an operator confirms it.
-- After missed runs, or an account that failed all day, the next scheduled run reaches back over the gap (up to 14 days), so no date keeps a half-restated number.
+- After missed runs, an FX outage, or an account that failed all day, the next scheduled run reaches back over the gap (up to 14 days), so no date keeps a half-restated number.
 - Reruns and backfills are idempotent: rerunning after a crash ends where one clean run ends.
 - Money is `DECIMAL` from the parser to gold; a test checks that planned plus unmapped spend equals total spend to the cent.
 

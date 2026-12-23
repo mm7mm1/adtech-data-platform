@@ -173,6 +173,19 @@ def test_the_log_row_is_stamped_when_the_run_ends(wh, world, registry):
     assert wh.last_loaded(RUN_LOG) > ctx.loaded_at
 
 
+def test_a_backfill_carries_the_time_it_ran(tmp_path, real_clock):
+    db = str(tmp_path / "backfill.duckdb")
+    real_clock["at"] = datetime(2026, 10, 20, 16, 5)
+    window = ["--start", "2026-10-05", "--end", "2026-10-11"]
+    assert main(["backfill", "--collector", "fx_rates", *window, "--db", db]) == 0
+    assert main(["backfill", "--collector", "meta", *window, "--db", db]) == 0
+    wh = Warehouse(db)
+    try:
+        assert wh.last_loaded("bronze_meta_campaign_daily") == real_clock["at"]
+    finally:
+        wh.close()
+
+
 def test_a_day_that_has_not_come_yet_is_refused(tmp_path, real_clock, capsys):
     db = tmp_path / "x.duckdb"
     assert main(["build", "--today", "2026-10-21", "--db", str(db)]) == 2

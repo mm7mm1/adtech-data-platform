@@ -102,6 +102,7 @@ after three attempts. Reproduced by scenario 4.
 1. Locate the hole: `SELECT date, COUNT(*) FROM bronze_meta_campaign_daily WHERE date BETWEEN ... GROUP BY date ORDER BY date`.
 2. Check the run log for those dates: a `failed` run, a `held` account, or no run at all (`missed_run`).
 3. Backfill the range for the affected collector and accounts (see [backfill recovery](#backfill-recovery)).
+   On a new warehouse the FX rates come first: spend from before the first rate cannot convert.
 4. If the platform itself no longer serves the data (retention limits), record the gap; do not fill
    it with estimates.
 
@@ -166,9 +167,11 @@ single cells, and rerun `adtech collect --only media_plan`.
 
 1. The previous table is still published and downstream models built on it; dashboards show
    yesterday's model, not a broken one.
-2. Run the check's query against the staging table, or rebuild locally:
-   `adtech build --tables silver_media_daily`, and read the reason.
-3. Fix the source (a missing FX rate: rerun `fx_rates`), or the SQL (deploy).
+2. Read the reason in the build log, or rebuild: `adtech build --tables silver_media_daily`. The
+   staging table is dropped after a failed build, so run the check's query on the model's SQL.
+3. Fix the source (a missing FX rate: [backfill](#backfill-recovery) `fx_rates` over those days), or
+   the SQL (deploy). `the published table repeats N keys` needs `adtech build --full-refresh`: a
+   `MERGE` does not remove a repeated row.
 4. Rebuild: `adtech build`. After a SQL change that alters columns: `adtech build --full-refresh`.
 
 **Verify.** The build log row for the model is `built`; `adtech health` has no `build_failed`.
@@ -245,6 +248,11 @@ than the 14-day catch-up (`catch_up_exceeded`), or data was lost before the wind
 adtech backfill --db adtech.duckdb --collector meta --start 2026-11-01 --end 2026-11-10 --accounts 926655215752976
 adtech build --db adtech.duckdb
 ```
+
+Every collector but the media plan (a snapshot) can be backfilled. `--collector fx_rates` takes no
+`--accounts`, and also stores the fixing before the first day, for a range that starts on a weekend.
+A media backfill that starts before the first stored rate is refused, with the FX backfill to run
+first: its spend could not convert to USD, and every later build of silver would fail.
 
 1. The range must end before today; it is rewritten in 7-day chunks, each its own transaction, so
    a failure midway leaves whole chunks either old or new, never mixed, and the command can simply

@@ -15,7 +15,7 @@ from adtech.collectors.meta import MetaCollector
 from adtech.collectors.tiktok import TikTokCollector
 from adtech.warehouse import BaseWarehouse
 
-__all__ = ["AccountCollector", "Collector", "RunSummary", "build_collectors"]
+__all__ = ["AccountCollector", "Collector", "FxCollector", "RunSummary", "build_collectors"]
 
 
 def build_collectors(wh: BaseWarehouse, platforms, *, sleep: Callable[[float], None] = time.sleep) -> list[Collector]:

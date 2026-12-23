@@ -91,8 +91,8 @@ is a public, synthetic reconstruction and must not touch real APIs or create bil
   BigQuery see the scheduler's local time labelled UTC.
 - **The retry budget is per call.** A report that polls for long counts as one call; the job timeout
   is what bounds a whole run.
-- **The empty-answer hold needs a person.** A genuinely paused account alerts until it is accepted
-  and set inactive. After its held dates leave the window the ERROR stops and a `silent_accounts`
+- **The empty-answer hold needs a person.** An account whose reported days the platform stops
+  returning alerts until it is set inactive, or its rows are accepted as wrong. After its held dates leave the window the ERROR stops and a `silent_accounts`
   WARNING remains for two weeks.
 
 ## Not verified

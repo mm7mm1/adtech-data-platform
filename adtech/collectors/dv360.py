@@ -72,6 +72,7 @@ class Dv360Collector(AccountCollector):
     name = "dv360"
     table = "bronze_dv360_io_daily"
     schema = SCHEMA
+    amount_column = "revenue"
     natural_key = ("date", "insertion_order_id")
 
     def fetch_account(self, account: Account, start: date, end: date) -> list[dict[str, Any]]:

@@ -200,6 +200,8 @@ class AccountCollector(Collector):
     key_column: ClassVar[str] = "account_id"
     # What identifies one row of a response; two rows with the same key are one record sent twice.
     natural_key: ClassVar[tuple[str, ...]] = ("date", "campaign_id")
+    # The column that says what a row is worth, named before --accept-empty deletes it.
+    amount_column: ClassVar[str] = "spend"
 
     @abstractmethod
     def fetch_account(self, account: Account, start: date, end: date) -> list[dict[str, Any]]:
@@ -352,17 +354,29 @@ class AccountCollector(Collector):
         dropped_dates = held_dates.get(account_id, set()) - {r["date"] for r in rows}
         if not dropped_dates:
             return False
-        if account_id in ctx.accept_empty:
-            log.warning(
-                "%s: account %s: clearing %d dates an operator confirmed as empty",
+        at_stake = self.rows_at_stake(account_id, dropped_dates)
+        if account_id not in ctx.accept_empty:
+            raise EmptyResponseError(
                 self.name,
-                account_id,
-                len(dropped_dates),
-                extra={"event": "accepted_empty", "account_id": account_id},
+                f"account {account_id} returned nothing where the warehouse holds {at_stake}",
             )
-            return True
-        days = sorted(dropped_dates)
-        raise EmptyResponseError(
+        log.warning(
+            "%s: account %s: deleting %s: the platform no longer returns them and an operator accepted that",
             self.name,
-            f"account {account_id} returned no rows for {len(days)} dates the warehouse holds ({days[0]}..{days[-1]})",
+            account_id,
+            at_stake,
+            extra={"event": "accepted_empty", "account_id": account_id},
         )
+        return True
+
+    def rows_at_stake(self, account_id: str, dates: set[date]) -> str:
+        """What accepting an empty answer deletes, so that nobody accepts it unseen."""
+        first, last = min(dates), max(dates)
+        held = self.wh.query(
+            f"SELECT date, COUNT(*) AS n, SUM({self.amount_column}) AS amount FROM {self.table} "
+            f"WHERE {self.key_column} = ? AND date BETWEEN ? AND ? GROUP BY 1",
+            [account_id, first, last],
+        )
+        lost = [r for r in held if r["date"] in dates]
+        rows, amount = sum(r["n"] for r in lost), sum(r["amount"] or 0 for r in lost)
+        return f"{rows} rows on {len(dates)} dates ({first}..{last}), {self.amount_column} {amount:.2f}"

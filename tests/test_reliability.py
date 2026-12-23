@@ -354,6 +354,22 @@ def test_a_media_backfill_older_than_the_rates_names_the_fx_backfill(tmp_path, c
         wh.close()
 
 
+def test_accepting_an_empty_answer_shows_what_it_deletes(wh, world, registry, caplog):
+    collector(MetaCollector, wh, world).run(RunContext(DAY))
+    account = world.advertisers[0].accounts["meta"]
+    lost = wh.query(
+        "SELECT COUNT(*) AS n, SUM(spend) AS spend FROM bronze_meta_campaign_daily WHERE account_id = ? AND date >= ?",
+        [account, date(2026, 10, 13)],
+    )[0]
+    at_stake = f"{lost['n']} rows on 2 dates (2026-10-13..2026-10-14), spend {lost['spend']:.2f}"
+    nxt, faults = date(2026, 10, 16), FaultInjector(mutations={("meta", account): emptied()})
+    held = collector(MetaCollector, wh, world, faults, day=nxt).run(RunContext(nxt))
+    assert at_stake in str(held.outcomes[account].error)
+    collector(MetaCollector, wh, world, faults, day=nxt).run(RunContext(nxt, accept_empty=frozenset({account})))
+    line = next(r.getMessage() for r in caplog.records if getattr(r, "event", None) == "accepted_empty")
+    assert "deleting " + at_stake in line
+
+
 @pytest.mark.parametrize("answer", [{"shift": True}, {"drop": "EUR"}])
 def test_an_fx_answer_that_loses_a_stored_rate_is_refused(wh, world, answer):
     from adtech.collectors.fx import FxCollector

@@ -131,11 +131,13 @@ intended trade: a stopped source alerts, a source loading zeros does not.
 paused account or a broken integration (a revoked permission that returns 200 and nothing). The
 window rewrite would delete the window's rows in both cases.
 
-**Decision.** The account is `held` with class `suspicious_empty` and keeps its rows. An operator
-who has confirmed the account really stopped reruns with `--accept-empty <account>`, which clears
-the window and records `accepted_empty`. Rows before the window are never touched.
+**Decision.** The account is `held` with class `suspicious_empty` and keeps its rows; the message says
+how many rows and how much spend are at stake. An account that merely stopped did deliver on those
+days, so it is set inactive in the registry and its rows stay. Only when the platform confirms that
+the earlier numbers were wrong does an operator rerun with `--accept-empty <account>`, which deletes
+them from the window and records `accepted_empty`. Rows before the window are never touched.
 
-**Cost.** A genuinely paused account raises an alert until someone confirms it.
+**Cost.** An account the platform stops answering for raises an alert until someone acts on it.
 
 ## 12. Money is DECIMAL from the parser to gold
 

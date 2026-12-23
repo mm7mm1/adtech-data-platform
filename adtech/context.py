@@ -26,8 +26,8 @@ class RunContext:
     # Init-only, so `loaded_at` is typed as always set; None means the
     # clock, or without one the scheduled slot of `mode` on `today`.
     at: InitVar[datetime | None] = None
-    # Accounts whose empty answer an operator has confirmed as real (docs/operations.md,
-    # "Unexpected empty responses"); every other empty answer over existing rows is held.
+    # Accounts for which an operator has confirmed that the rows they no longer return were wrong
+    # (docs/operations.md, "Unexpected empty responses"); every other empty answer over existing rows is held.
     accept_empty: frozenset[str] = frozenset()
     run_id: str = ""
     # The clock of a real run; None replays the schedule.

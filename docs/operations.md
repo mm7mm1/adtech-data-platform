@@ -108,21 +108,26 @@ after three attempts. Reproduced by scenario 4.
 
 ## Unexpected empty responses
 
-**Signal.** Account `held` with class `suspicious_empty`; the ERROR line says the response was
-empty for dates the table holds. Reproduced by scenario 6.
+**Signal.** Account `held` with class `suspicious_empty`; the message names the rows, the dates and
+the spend the table holds and the platform no longer returns. Reproduced by scenario 6.
 
-1. Confirm with the business owner whether the account really stopped delivering.
-2. If it did not: the integration is broken (a permission that still returns 200, a report id
-   pointing at the wrong advertiser). Fix it as an auth or config problem. The rows stayed.
-3. If it did: rerun with the account accepted,
-   `adtech collect --only meta --mode retry --accept-empty <account>`. The run log records
-   `accepted_empty`. Rows before the window are kept. Then set the account inactive in the registry
-   so tomorrow's run does not raise the same alert.
+An account that stops delivering still returns its past days, so a hold is not proof that it
+stopped: the platform has withdrawn delivery it had reported.
+
+1. Check the integration first: a permission that still returns 200, a report id pointing at the
+   wrong advertiser. Fix it as an auth or config problem. The rows stayed.
+2. If the account is closed or no longer ours, set it inactive in the registry. The alert stops and
+   the rows stay: that spend was real.
+3. Only if the platform confirms that the numbers it had reported were wrong, delete them:
+   `adtech collect --only meta --mode retry --accept-empty <account>`. This removes the rows named in
+   the message from bronze, and the next build removes them from silver and gold; the run repeats
+   what it deletes in an `accepted_empty` WARNING. Rows before the window are kept.
 4. If every account of a collector comes back empty, the run fails and writes nothing: treat it as
    an outage of that integration.
 5. FX rates follow the same rule: an answer that no longer has a currency the table holds for that
    day, or answers a stored day with an older fixing, fails `fx_rates` with `suspicious_empty` and
-   leaves the rates in place. Once the provider confirms it, rerun with `--accept-empty fx_rates`.
+   leaves the rates in place. Once the provider confirms it, rerun with `--accept-empty fx_rates`,
+   which deletes the rates it names.
 
 ## Schema change or contract violation
 

@@ -523,7 +523,11 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("--mode", choices=[NORMAL, RETRY], default=NORMAL)
     c.add_argument("--only", nargs="+", metavar="COLLECTOR")
     c.add_argument(
-        "--accept-empty", nargs="+", metavar="ACCOUNT", help="accounts, or fx_rates, whose empty answer is real"
+        "--accept-empty",
+        nargs="+",
+        metavar="ACCOUNT",
+        help="delete the rows these accounts (or fx_rates) no longer return, once the platform has confirmed "
+        "that they were wrong; not for an account that merely stopped",
     )
     c.set_defaults(func=cmd_collect)
     bf = sub.add_parser("backfill", parents=[common], help="rewrite a date range of one collector, in chunks")
@@ -532,7 +536,7 @@ def parser() -> argparse.ArgumentParser:
     bf.add_argument("--end", required=True, type=date.fromisoformat)
     bf.add_argument("--chunk-days", type=int, default=7)
     bf.add_argument("--accounts", nargs="+", metavar="ACCOUNT", help="only these accounts")
-    bf.add_argument("--accept-empty", nargs="+", metavar="ACCOUNT")
+    bf.add_argument("--accept-empty", nargs="+", metavar="ACCOUNT", help="as for collect")
     bf.set_defaults(func=cmd_backfill)
     b = sub.add_parser("build", parents=[common], help="build silver and gold")
     b.add_argument("--tables", nargs="+", metavar="MODEL", help="these models and what they read from")

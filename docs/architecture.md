@@ -180,6 +180,6 @@ account, and its mutations duplicate, rename, add, empty or restate records in a
 
 ## Production scale, for context
 
-The original system had about 43k lines of Python, 9k lines of SQL and 80+ test modules, built
-over five months (680+ commits, 155 merged pull requests). These figures describe that codebase,
-not this one.
+The original system had 40k+ lines of Python and SQL and 80+ test modules, built over several
+months (600+ commits, 100+ merged pull requests). These rounded figures describe that codebase, not
+this one.

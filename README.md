@@ -22,17 +22,17 @@ GCP project while the client dashboards kept running. That code belongs to the a
 repository is a from-scratch reimplementation of the architecture: it contains no production code,
 data or identifiers, and every advertiser, account and number in it is synthetic.
 
-The figures below describe the original system (December 2026). Nothing in this repository
-measures or reproduces them.
+The figures below describe the original system and are rounded down on purpose. Nothing in this
+repository measures or reproduces them.
 
 | | Production |
 |---|---|
-| Deployable units | 45 Cloud Functions (Gen2) and 8 Cloud Run jobs, run by 71 Cloud Scheduler jobs |
+| Deployable units | 50+ Cloud Functions (Gen2) and Cloud Run jobs, run by 70+ Cloud Scheduler jobs |
 | Sources | Google Ads, DV360, CM360, Meta, TikTok, a regional ad network, Google Sheets, public APIs |
-| Warehouse | BigQuery: 121 bronze tables, 13 silver, 16 gold, 50+ SQL models |
-| Data volume | ~2.4 billion rows and ~590 GiB across the layers; bronze alone ~1 billion rows (230 GiB), the largest table ~350 million |
+| Warehouse | BigQuery: 100+ bronze tables, 25+ silver and gold, 50+ SQL models |
+| Data volume | 2+ billion rows and 500+ GiB across the layers, the largest table 300+ million rows |
 | Delivery | CI runs the tests and a secret scan, and deploys only the packages a change reaches |
-| Migration | Old and new pipelines ran side by side, with a table-by-table reconciliation of ~90 bronze pairs before the cut-over |
+| Migration | Old and new pipelines ran side by side, with a table-by-table reconciliation of 80+ bronze pairs before the cut-over |
 | Consumers | Looker Studio dashboards for clients and planners, Google Sheets, a chat alert bot |
 
 I was responsible for the architecture, every collector, the silver and gold models, CI/CD,

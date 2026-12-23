@@ -11,12 +11,12 @@ These are the facts about the original system that this repository states, and n
 - The reporting platform was migrated off a legacy GCP project while the client dashboards kept
   running.
 - Old and new pipelines ran side by side.
-- About 90 bronze table pairs were reconciled table by table before the cut-over.
+- 80+ bronze table pairs were reconciled table by table before the cut-over.
 - I was responsible for the migration, as for the architecture, the collectors, the silver and gold
   models, CI/CD and monitoring.
-- After the migration the platform had 45 Cloud Functions (Gen2) and 8 Cloud Run jobs run by 71
-  Cloud Scheduler jobs, and BigQuery held 121 bronze, 13 silver and 16 gold tables, about 2.4 billion
-  rows and 590 GiB (December 2026).
+- After the migration the platform had 50+ Cloud Functions (Gen2) and Cloud Run jobs run by 70+
+  Cloud Scheduler jobs, and BigQuery held 100+ tables with 2+ billion rows and 500+ GiB. These
+  figures are rounded down on purpose.
 
 The legacy schemas, the reconciliation queries, the tolerances, the duration of the parallel run and
 the cut-over steps are not described here, because they are not public and are not reconstructed
@@ -134,17 +134,3 @@ General practice, not a description of the original migration:
   fixed period, and keep the reconciliation running after the cut-over until that period ends.
 - Keep the reconciliation report as an artefact of the decision: which pairs, which dates, which
   tolerances, who accepted each warning.
-
-## Interview walkthrough, in five steps
-
-1. **Situation.** A reporting platform on a legacy GCP project had to move without a dashboard
-   outage; old and new pipelines ran side by side.
-2. **Approach.** Reconcile every bronze pair (about 90 in production) before cut-over, table by
-   table, rather than comparing dashboards.
-3. **Technique (reconstructed here).** Mapping in configuration; counts per date, duplicate keys,
-   missing and extra keys, per-key measures with explicit tolerances, daily drift; critical vs
-   non-critical pairs; a cut-over gate that fails loudly.
-4. **What the demo shows.** Seeded defects of each kind are all caught, a float-noise offset passes
-   inside tolerance, a non-critical difference only warns, a clean copy is ready.
-5. **What I would add.** Consumer-by-consumer cut-over behind views, a fixed read-only period for the
-   legacy pipeline, and the report kept as the record of the decision.

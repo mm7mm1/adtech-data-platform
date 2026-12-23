@@ -3,7 +3,7 @@
 # keys and measures must be among them. Tolerances: a measure differs when
 # |legacy - new| > max(abs_tolerance, rel_tolerance * |legacy|).
 #
-# The production migration reconciled ~90 bronze pairs; these six stand in for them.
+# The production migration reconciled 80+ bronze pairs; these six stand in for them.
 
 [cutover]
 # Every critical pair must PASS over at least this many dates.

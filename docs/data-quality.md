@@ -34,9 +34,10 @@ The list of models with their keys and checks is in [architecture.md](architectu
 
 | Alert | Severity | Rule |
 |---|---|---|
-| `freshness` | ERROR | A bronze table's newest data date is more than 1 day behind (FX: 3, because there is no weekend fixing) |
+| `freshness` | ERROR | A bronze table's newest data date is more than 1 day behind (FX: 3, because there is no weekend fixing), or that of `silver_media_daily`, `silver_conversions_daily` or `gold_plan_line_daily` more than 2 (they end a day earlier until the day's first build) |
 | `stale_accounts` | ERROR | An active account was not rewritten today, after the retry run: its window rows are older than today, or the run log's latest outcome for it today is skipped or held |
-| `missed_run` | ERROR | A scheduled run (12 a day: 7 normal, 5 retry) has no run-log row, counted from the first day the log has |
+| `missed_run` | ERROR | A scheduled run (12 a day: 7 normal, 5 retry) has no run-log row, counted from the first day the log has; a run of today counts 30 minutes (the job timeout) after its slot |
+| `missed_build` | ERROR | A model has no build of any outcome today, from 30 minutes after the 08:25 slot on |
 | `build_failed` | ERROR | A model's latest build failed |
 | `silent_accounts` | WARNING | An active account has rows in the 14 days before its window and none in it: an empty answer that outlived the hold, or a paused account |
 | `volume` | WARNING | Yesterday's rows are below half the median of the 14 days before |
@@ -55,11 +56,11 @@ Counts per date, duplicate keys, missing and extra keys, per-key measures with t
 adtech status --db adtech.duckdb          # today's run log: runs, and accounts not written
 adtech status --db adtech.duckdb --all    # every account, including the written ones
 adtech report --db adtech.duckdb          # pacing and unmapped spend by reason
-adtech freshness --db adtech.duckdb       # bronze tables behind their allowed lag
+adtech freshness --db adtech.duckdb       # tables behind their allowed lag
 ```
 
 `sql/bigquery/monitoring/freshness_and_volume.sql` is the BigQuery form of the freshness and
-volume rules.
+volume rules for bronze.
 
 ## What is not checked
 

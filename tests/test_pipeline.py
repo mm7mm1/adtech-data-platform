@@ -7,7 +7,7 @@ from adtech.cli import main
 from adtech.collectors import build_collectors
 from adtech.context import RunContext
 from adtech.monitoring.freshness import FreshnessCheck, lagging_tables
-from adtech.pipeline import collect, no_sleep, simulate
+from adtech.pipeline import collect, no_sleep, run_day, simulate
 from adtech.sources.fake_apis import Platforms
 from adtech.sources.synthetic import World
 from adtech.warehouse import Warehouse
@@ -199,6 +199,42 @@ def test_the_demo_date_is_for_duckdb_only(monkeypatch):
     monkeypatch.setattr(cli, "wall_clock", lambda: datetime(2026, 12, 23, 9))
     dates = {w: cli.default_today("build", cli.run_clock(Namespace(warehouse=w))) for w in ("duckdb", "bigquery")}
     assert dates == {"duckdb": cli.DEMO_TODAY, "bigquery": date(2026, 12, 23)}
+
+
+def test_a_day_without_a_build_is_reported_once_the_build_is_due(wh, world):
+    from adtech.monitoring.health import health_check
+
+    simulate(wh, world, today=TODAY, days=10, with_incident=False)
+    next_day = TODAY + timedelta(days=1)
+    run_day(wh, world, next_day, build_models=False)
+
+    def missed(now=None):
+        return [a.line() for a in health_check(wh, next_day, now=now) if a.kind == "missed_build"]
+
+    assert len(missed()) == 1 and "no build of any model on 2026-10-21" in missed()[0]
+    assert missed(datetime(2026, 10, 21, 8, 30)) == []  # the 08:25 build may still be running
+    assert len(missed(datetime(2026, 10, 21, 9))) == 1
+
+
+def test_a_run_that_is_not_due_yet_is_not_missed(wh, world):
+    from adtech.monitoring.health import health_check
+
+    simulate(wh, world, today=TODAY, days=10, with_incident=False)
+    dawn = datetime(2026, 10, 21, 6, 30)
+
+    def missed(now):
+        return {a.kind for a in health_check(wh, dawn.date(), now=now) if a.kind.startswith("missed")}
+
+    assert missed(dawn) == set()
+    assert missed(dawn.replace(hour=12)) == {"missed_run", "missed_build"}
+
+
+def test_silver_and_gold_left_behind_fresh_bronze_are_flagged(wh, world):
+    simulate(wh, world, today=TODAY, days=10, with_incident=False)
+    for offset in (1, 2):
+        run_day(wh, world, TODAY + timedelta(days=offset), build_models=False)
+    behind = [lag.table for lag in lagging_tables(wh, TODAY + timedelta(days=2))]
+    assert behind == ["silver_media_daily", "silver_conversions_daily", "gold_plan_line_daily"]
 
 
 def test_init_warehouse_is_for_bigquery_only(tmp_path, monkeypatch):

@@ -63,11 +63,11 @@ ALL_LAYERS = ("config", "bronze", "silver", "gold", "ops")
 DATASETS = {
     "collect": ("config", "bronze", "ops"),
     "backfill": ("config", "bronze", "ops"),
-    "health": ("config", "bronze", "ops"),
+    "health": ALL_LAYERS,
     "build": ALL_LAYERS,
     "report": ALL_LAYERS,
     "status": ("ops",),
-    "freshness": ("bronze",),
+    "freshness": ("bronze", "silver", "gold"),
     "seed-registry": ("config", "ops"),
 }
 # Set by Cloud Run in every job execution and every service instance.
@@ -199,8 +199,7 @@ def print_report(wh: BaseWarehouse, today: date, out=None) -> None:
 
     lagging = lagging_tables(wh, today)
     print(
-        "\nFreshness: "
-        + ("every bronze table within its lag" if not lagging else "; ".join(lag.line() for lag in lagging)),
+        "\nFreshness: " + ("every table within its lag" if not lagging else "; ".join(lag.line() for lag in lagging)),
         file=out,
     )
 
@@ -305,7 +304,7 @@ def cmd_build(args) -> int:
 
 
 def cmd_health(args) -> int:
-    alerts = health_check(open_warehouse(args), args.today)
+    alerts = health_check(open_warehouse(args), args.today, now=args.clock() if args.clock else None)
     sink = LogSink()
     for alert in alerts:
         sink.emit(alert)
@@ -545,9 +544,7 @@ def parser() -> argparse.ArgumentParser:
     st = sub.add_parser("status", parents=[common], help="the run log of a day")
     st.add_argument("--all", action="store_true", help="every account, not only the ones that need a look")
     st.set_defaults(func=cmd_status)
-    sub.add_parser("freshness", parents=[common], help="list bronze tables behind their lag").set_defaults(
-        func=cmd_freshness
-    )
+    sub.add_parser("freshness", parents=[common], help="list tables behind their lag").set_defaults(func=cmd_freshness)
     sub.add_parser("report", parents=[common], help="print pacing and data-quality summary").set_defaults(
         func=cmd_report
     )

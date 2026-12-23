@@ -19,7 +19,7 @@ zone of the shell. The jobs run in `var.time_zone`, so set the same zone before 
 | Structured log | stdout as JSON with `--json-logs` | `severity`, `message`, `logging.googleapis.com/labels` {`run_id`, `collector`}, and `account_id`, `failure_class`, `event`, `attempt`, `model` when set. Cloud Logging turns the labels into entry labels and the rest into `jsonPayload` |
 | Run log | `ops_run_log` | One row per collector run (`succeeded`, `partial`, `noop`, `failed`) and one per account it tried (`written`, `skipped`, `held`, `accepted_empty`, or `not_written` when the run failed as a whole), with class, attempts, rows, dropped duplicates, drift, window |
 | Build log | `ops_build_log` | One row per model build: `built` or `failed`, rows, the failure reason |
-| Alerts | `AlertSink` (`monitoring/health.py`) | `freshness`, `stale_accounts`, `missed_run`, `build_failed` (ERROR), `silent_accounts`, `volume` (WARNING). `LogSink` writes each as an ERROR or WARNING line with `event=alert`; in GCP the log-based alert policy in `infra/terraform/monitoring.tf` turns ERROR lines from the jobs into notifications, and a second policy fires on any failed Cloud Run execution, which covers crashes that log nothing |
+| Alerts | `AlertSink` (`monitoring/health.py`) | `freshness`, `stale_accounts`, `missed_run`, `missed_build`, `build_failed` (ERROR), `silent_accounts`, `volume` (WARNING). `LogSink` writes each as an ERROR or WARNING line with `event=alert`; in GCP the log-based alert policy in `infra/terraform/monitoring.tf` turns ERROR lines from the jobs into notifications, and a second policy fires on any failed Cloud Run execution, which covers crashes that log nothing |
 | Retries | Log lines with `event=retry` | `meta 9266... failed (2, transient), retrying in 3.4 s (attempt 2 of 3)`; the run log keeps the attempt count |
 | Cost | `sql/bigquery/monitoring/cost_by_step.sql` | Bytes billed and list-price cost per pipeline step from `INFORMATION_SCHEMA.JOBS`, by job label |
 
@@ -178,8 +178,8 @@ single cells, and rerun `adtech collect --only media_plan`.
 
 ## Data freshness incident
 
-**Signal.** `freshness` ERROR for a bronze table, often with `missed_run` when the scheduler did
-not start a job. Reproduced by scenario 10.
+**Signal.** `freshness` ERROR, often with `missed_run` or `missed_build` when the scheduler did not
+start a job. Reproduced by scenario 10.
 
 1. `missed_run` present: the job did not start. Check `gcloud scheduler jobs list --location us-central1`
    (paused? failing auth to Cloud Run?) and `gcloud run jobs executions list --job collect-meta --region us-central1 --limit 5`.
@@ -189,6 +189,9 @@ not start a job. Reproduced by scenario 10.
 4. The next run reaches back over the gap by itself (a `catch_up` WARNING names the start date;
    see [failure-scenarios.md](failure-scenarios.md#what-scenario-10-shows-about-rolling-windows)).
    Only a gap longer than 14 days needs a backfill: the `catch_up_exceeded` ERROR prints the command.
+5. `missed_build`, or `freshness` for a silver or gold table while bronze is fresh: the build did not
+   run. Check the `build-models` entries the same way and start it by hand (`adtech build`); it
+   covers everything loaded since the last one.
 
 ## Changing a bronze schema
 

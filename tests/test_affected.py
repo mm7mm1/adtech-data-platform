@@ -27,6 +27,7 @@ def test_shared_code_and_the_image_reach_every_unit():
     every = sorted(UNITS)
     assert affected_units(["adtech/errors.py"]) == every
     assert affected_units(["adtech/pipeline.py"]) == every
+    assert affected_units(["adtech/bigquery.py"]) == every  # every scheduled job writes through it
     assert affected_units(["pyproject.toml"]) == every
 
 

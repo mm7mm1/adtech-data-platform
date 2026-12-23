@@ -14,7 +14,7 @@ leaves the previous data in place; nothing is "loaded with a warning".
 | No key twice | `AccountCollector` dedupe on the natural key | Exact copies dropped and counted; different copies: account skipped as `contract` |
 | Every row inside the window being rewritten | `check_window` | Account skipped as `contract` |
 | Not empty over existing rows | `check_window` against `Warehouse.key_dates` | Account held as `suspicious_empty` until an operator accepts it |
-| Numbers parse exactly | Parsers produce `Decimal`; media plan rows are validated whole | Account skipped; the media plan fails whole with every bad row listed |
+| Numbers parse exactly | Parsers produce `Decimal`; media plan rows are validated whole, and a plan number must be written like `24000.00` or `24,000.00` (a space may group thousands): `24 000,00` or `24.000` could mean another amount | Account skipped; the media plan fails whole with every bad row listed |
 
 ## 2. At transformation, per model
 

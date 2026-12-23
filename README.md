@@ -123,7 +123,7 @@ adtech init-warehouse && adtech seed-registry && adtech collect && adtech build 
 | [Migration](docs/migration.md) | The migration case study and the reconciliation demo |
 | [Failure scenarios](docs/failure-scenarios.md) | Ten scenarios, what each guarantees and how it is checked |
 | [Data quality](docs/data-quality.md) | Contracts, checks, unique keys, reconciliation tolerances |
-| [Operations](docs/operations.md) | Run log, alerts, and runbooks for ten incident types |
+| [Operations](docs/operations.md) | Run log, alerts, and runbooks for eleven incident types |
 | [Infrastructure](docs/infrastructure.md) | Terraform, CI, deployment safety, cost |
 | [Known limitations](docs/limitations.md) | What this repository does not do or prove |
 | [BigQuery SQL](sql/bigquery/README.md) | The BigQuery form of each warehouse operation |

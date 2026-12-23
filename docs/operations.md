@@ -147,6 +147,14 @@ retry run; skipped: <account>: <code>`.
 2. Act only if the retry run fails them too: route by the class in the run log to the runbook above.
 3. A `config` class (HTTP 400, a bad report id) is fixed in the account registry; no deploy.
 
+## Media plan with bad rows
+
+**Signal.** `media_plan` fails with `PlanError`, one line per bad sheet row; the previous plan stays.
+
+`'24 000,00' is not a number like 24000.00 or 24,000.00` means the sheet shows numbers in a
+decimal-comma locale. Change the sheet's locale (File, Settings) or the column's number format, not
+single cells, and rerun `adtech collect --only media_plan`.
+
 ## Invalid warehouse transformation
 
 **Signal.** `build_failed` alert; `ops_build_log` row with status `failed` and the check that broke

@@ -20,7 +20,7 @@ leaves the previous data in place; nothing is "loaded with a warning".
 
 | Check | Where | On failure |
 |---|---|---|
-| Unique key | `Model.unique_key`, checked on the staged table | Model fails; the previous table stays |
+| Unique key | `Model.unique_key`, checked on the staged table and, before a `MERGE`, on the slice of the published table it goes into | Model fails; the previous table stays |
 | Model-specific checks | `Model.checks`: queries that must return no rows (USD conversion, registry membership, no negative delivery, a rate every day, a known pacing status) | Model fails; the previous table stays |
 | Not empty | Every model except `gold_unmapped_spend` | Model fails; the previous table stays |
 | Same columns as the published table | Incremental `MERGE` | Model fails; a full refresh is needed for a schema change |

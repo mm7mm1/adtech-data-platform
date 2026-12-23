@@ -55,12 +55,14 @@ production system that did not happen.
 **Context.** A model that fails halfway, or one that builds without error but wrong, replaces a
 good table with a broken one.
 
-**Decision.** Each model is built into `_stg_<table>`. It must be non-empty unless empty is a
-valid result, and it must pass its checks. Only then does it replace the table, in one
-statement.
+**Decision.** Each model is built into a staging table of that build alone (`_stg_<table>_<token>`).
+It must be non-empty unless empty is a valid result, and it must pass its checks. Only then does it
+replace the table, in one statement. Two builds that overlap (the schedule and one started by hand)
+therefore never check, merge or drop each other's rows.
 
 **Cost.** Checks are SQL conditions written per model. A check that is too weak lets a bad build
-through.
+through. A build that dies leaves its staging table behind: on BigQuery it expires after a day, on
+DuckDB the next build drops it.
 
 ## 6. Build on stale sources; alert on lag separately
 

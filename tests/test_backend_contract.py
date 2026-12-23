@@ -16,7 +16,7 @@ import functools
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -344,6 +344,39 @@ def test_a_writer_that_keeps_losing_fails_loudly_and_keeps_the_rival_rows(backen
     assert isinstance(error, PlatformError) and "concurrent update" in str(error)
     assert rows(wh, META) == before
     assert [name for name in ours.expiring("ops") if name.startswith("load_")] == []  # its load table is gone
+
+
+def test_two_builds_at_once_leave_the_tables_of_one(backend, monkeypatch):
+    if backend.name == "duckdb":
+        pytest.skip("a DuckDB file has one writing process; a second one cannot open it")
+    from adtech.transform import runner
+
+    wh, w = backend.open(), world()
+    clean_history(wh, w)
+    rival = backend.open()  # an operator's full refresh, started while the scheduled build runs
+    check, results = runner.check, {}
+
+    def rival_builds_first(warehouse, model, staging):
+        if warehouse is wh and model.name == "silver_media_daily":  # staged, not merged yet
+            results["rival"] = build(rival, DAY, full_refresh=True)
+        check(warehouse, model, staging)
+
+    monkeypatch.setattr(runner, "check", rival_builds_first)
+    results["ours"] = build(wh, DAY)
+    assert {name: r.failed for name, r in results.items()} == {"rival": {}, "ours": {}}
+    assert state(wh) == reference(clean_history)
+
+
+def test_staging_expires_and_what_it_publishes_does_not(backend):
+    if backend.name == "duckdb":
+        pytest.skip("DuckDB tables do not expire; the next build drops an abandoned staging table")
+    wh = backend.open()
+    clean_history(wh, world())
+    published = {**backend.client.expiring("silver"), **backend.client.expiring("gold")}
+    assert "media_daily" in published and set(published.values()) == {None}
+    wh.create_table_as("_stg_gold_pacing_dead", "SELECT 1 AS x")  # a build that dies here cleans nothing up
+    left = datetime.now(UTC) + timedelta(days=1) - backend.client.expiring("gold")["_stg_pacing_dead"]
+    assert abs(left) < timedelta(minutes=5)
 
 
 def terraform_tables() -> dict[str, list[dict[str, str]]]:

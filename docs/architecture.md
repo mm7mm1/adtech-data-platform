@@ -50,7 +50,7 @@ flowchart LR
 |---|---|---|
 | `config_*` | Account registry: platform, account id, advertiser, report id, active flag | By analysts, `INSERT`/`UPDATE` |
 | `bronze_*` | What each source returned, in an explicit schema: ids as text, dates as `DATE`, money as `DECIMAL`, `_loaded_at` on every row | Collectors: a rolling window is rewritten in one transaction, everything older is kept |
-| `silver_*` | All platforms in one shape: spend in USD, advertiser from the registry, plan line from the campaign name | SQL models: an incremental `MERGE` over a lookback, or a full rebuild into `_stg_<table>` and a swap |
+| `silver_*` | All platforms in one shape: spend in USD, advertiser from the registry, plan line from the campaign name | SQL models: an incremental `MERGE` over a lookback, or a full rebuild into a staging table and a swap |
 | `gold_*` | What dashboards read: delivery per plan line and day, pacing, unmapped spend | Full rebuild, staged and swapped |
 | `ops_*` | `ops_run_log`: one row per collector run and one per account it tried, with the account's status; `ops_build_log`: one row per model build | Appended by the pipeline |
 
@@ -151,7 +151,7 @@ with a failure class, so the run log and the alerts classify a warehouse failure
 | Schema evolution | A writer's new column: `ALTER TABLE ... ADD COLUMN`; a dropped or retyped one: refused | A writer's new column: a `NULLABLE` field appended through the tables API; a dropped or retyped one: refused. Both point at docs/operations.md, "Changing a bronze schema" |
 | Datasets | the file | Created by Terraform (or `adtech init-warehouse` in a dev project); each command checks the ones it uses exist in `ADTECH_BQ_LOCATION` before writing |
 | Incremental MERGE | `MERGE ... WHEN NOT MATCHED BY SOURCE AND t.date >= since THEN DELETE` | Same syntax; without the constant date filter the `BY SOURCE` branch scans the whole target |
-| Publication | `CREATE OR REPLACE` inside a transaction | DDL is not allowed in a transaction on permanent tables; the staging table is built by `CREATE OR REPLACE TABLE ... AS`, then published with a `WRITE_TRUNCATE` copy job, which is atomic |
+| Publication | `CREATE OR REPLACE` inside a transaction | DDL is not allowed in a transaction on permanent tables; the build's own staging table is built by `CREATE OR REPLACE TABLE ... AS` with a one-day expiry, the expiry is cleared after the checks, then it is published with a `WRITE_TRUNCATE` copy job, which is atomic |
 | Log tables | `INSERT` in a transaction | One `WRITE_APPEND` load job, with the table's own fields and modes |
 | Money | `DECIMAL(18,6)` | `NUMERIC` (precision 38, scale 9) |
 | Checks | Queries that must return zero rows | The same queries on the staging table, before anything is published (`sql/bigquery/` shows the `ASSERT` form) |

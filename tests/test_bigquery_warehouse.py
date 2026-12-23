@@ -487,6 +487,17 @@ def test_swap_publishes_with_a_write_truncate_copy_job(bq, client):
     assert client.deleted == ["gold._stg_pacing"]
 
 
+def test_swap_publishes_nothing_while_the_staging_table_would_expire(bq, client):
+    def refuse(table, fields):
+        assert fields == ["expires"] and table.expires is None
+        raise forbidden("accessDenied")
+
+    client.update_table = refuse
+    with pytest.raises(PlatformError, match="clear the expiry"):
+        bq.swap("gold_pacing", "_stg_gold_pacing")
+    assert client.copies == []
+
+
 def test_an_append_declares_the_modes_of_the_live_table(bq, client):
     client.catalog["ops.build_log"] = bigquery.Table(
         f"{PROJECT}.ops.build_log",
@@ -524,6 +535,9 @@ def test_create_table_as_carries_the_layout(bq, client):
     sql = client.queries[0].sql
     assert sql.startswith("CREATE OR REPLACE TABLE `sandbox-project`.silver._stg_media_daily\nPARTITION BY date")
     assert "CLUSTER BY advertiser_id, platform" in sql
+    assert "INTERVAL 24 HOUR" in sql, "a staging table expires"
+    bq.create_table_as("gold_kept", "SELECT 1 AS k")
+    assert "OPTIONS" not in client.queries[1].sql
 
 
 def test_the_incremental_merge_runs_as_one_transaction_with_constant_filters(bq, client):
@@ -645,10 +659,11 @@ def test_a_full_build_publishes_with_a_copy_job_and_logs_the_build(client):
     assert summary.ok, summary.failed
 
     create = client.queries[0]
-    assert create.sql.startswith("CREATE OR REPLACE TABLE `sandbox-project`.gold._stg_check")
+    assert create.sql.startswith("CREATE OR REPLACE TABLE `sandbox-project`.gold._stg_check_")
+    staging = create.sql.split()[4].replace(f"`{PROJECT}`.", "")
     assert create.config.labels == {"step": "build", "model": "gold_check"}
     (copy,) = client.copies
-    assert (copy.source, copy.destination) == ("gold._stg_check", "gold.check")
+    assert (copy.source, copy.destination) == (staging, "gold.check")
     assert client.loads[-1].destination == "ops.build_log"
     assert client.loads[-1].rows[0]["status"] == "built"
 

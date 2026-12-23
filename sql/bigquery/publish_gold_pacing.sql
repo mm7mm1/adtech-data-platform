@@ -2,8 +2,12 @@
 -- 1. Build into a staging table. DDL is not allowed inside a transaction, so the build, the
 --    checks and the publication are separate steps, and a failure at any step leaves the
 --    published table as it was.
+--    The adapter adds a token of the build's own to the staging name, so that two builds never
+--    share a table; one left by a build that died expires after a day.
 -- @as_of DATE. A shortened form of adtech/transform/sql/gold_pacing.sql.
-CREATE OR REPLACE TABLE gold._stg_pacing AS
+CREATE OR REPLACE TABLE gold._stg_pacing
+OPTIONS (expiration_timestamp = TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 24 HOUR))
+AS
 WITH delivered AS (
     SELECT plan_line_id, SUM(cost_usd) AS spent_usd
     FROM gold.plan_line_daily
@@ -34,7 +38,9 @@ ASSERT (
     SELECT COUNT(*) FROM (SELECT plan_line_id FROM gold._stg_pacing GROUP BY 1 HAVING COUNT(*) > 1)
 ) = 0 AS 'unique (plan_line_id)';
 
--- 3. Publish with a copy job, outside SQL:
+-- 3. Publish. The expiry goes first, so that the copy cannot hand it to the published table.
+ALTER TABLE gold._stg_pacing SET OPTIONS (expiration_timestamp = NULL);
+--    Then a copy job, outside SQL:
 --      bq cp --force gold._stg_pacing gold.pacing
 --    WRITE_TRUNCATE is applied as one update when the job completes, so readers see the old
 --    table or the new one. Then drop the staging table.

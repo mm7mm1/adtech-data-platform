@@ -124,7 +124,7 @@ What the jobs do in BigQuery, and the grants it relies on:
 | Job | Writes | Reads |
 |---|---|---|
 | `collect-*` | `bronze.<table>` (created on first write: day-partitioned on `date`, clustered on the account, partition filter required); `ops.load_bronze_<table>_<token>`, a load table of that write alone, dropped after it and set to expire after a day in case the job dies first; `ops.run_log` (load jobs, `WRITE_APPEND`) | `config.platform_accounts`, `ops.run_log` |
-| `build-models` (`build`) | `silver.*`, `gold.*` and their `_stg_*` staging tables (CTAS, copy jobs, MERGE); `ops.build_log` | `config`, `bronze`, `silver`, `ops` |
+| `build-models` (`build`) | `silver.*`, `gold.*` and their `_stg_<table>_<token>` staging tables, one set per build, set to expire after a day in case the job dies first (CTAS, table updates, copy jobs, MERGE); `ops.build_log` | `config`, `bronze`, `silver`, `ops` |
 | `build-models` (`health`) | nothing | `bronze` (and its `INFORMATION_SCHEMA.PARTITIONS`), `config`, `ops` |
 
 These fit the grants below: the collector edits `bronze` and `ops` and reads

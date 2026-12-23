@@ -1,9 +1,9 @@
 """Builds silver and gold from plain SQL files, one file per table.
 
-Each model is built into `_stg_<table>`, checked, and only then published. A
-model that fails, comes out empty or breaks a check leaves yesterday's table
-where it was, and the run goes on: the dashboards keep showing a day-old
-number rather than a hole.
+Each model is built into a staging table of its own (`_stg_<table>_<token>`),
+checked, and only then published. A model that fails, comes out empty or breaks
+a check leaves yesterday's table where it was, and the run goes on: the
+dashboards keep showing a day-old number rather than a hole.
 
 Two ways to publish:
 
@@ -33,7 +33,7 @@ from pathlib import Path
 
 from adtech.logging_setup import bound
 from adtech.monitoring.runlog import BUILD_LOG, RUN_LOG, record_build
-from adtech.warehouse import BaseWarehouse
+from adtech.warehouse import STAGING_PREFIX, BaseWarehouse
 
 log = logging.getLogger(__name__)
 
@@ -236,21 +236,27 @@ def merge_sql(model: Model, target: str, staging: str, columns: Sequence[str], s
     names = ", ".join(columns)
     values = ", ".join(f"s.{c}" for c in columns)
     return (
-        f"MERGE INTO {target} AS t USING {staging} AS s ON {on}\n"
+        f"MERGE INTO {target} AS t\n"
+        # A staged row older than `since` cannot match (ON looks at the slice only) and would be inserted again.
+        f"USING (SELECT * FROM {staging} WHERE date >= DATE '{since.isoformat()}') AS s ON {on}\n"
         f"WHEN MATCHED THEN UPDATE SET {updates}\n"
         f"WHEN NOT MATCHED THEN INSERT ({names}) VALUES ({values})\n"
         f"WHEN NOT MATCHED BY SOURCE AND {window} THEN DELETE"
     )
 
 
+def repeated_keys(wh: BaseWarehouse, model: Model, table: str, since: date | None = None) -> int:
+    key = ", ".join(model.unique_key)
+    where = f" WHERE date >= DATE '{since.isoformat()}'" if since else ""
+    return wh.scalar(f"SELECT COUNT(*) FROM (SELECT {key} FROM {table}{where} GROUP BY ALL HAVING COUNT(*) > 1)")
+
+
 def check(wh: BaseWarehouse, model: Model, staging: str) -> None:
     if not model.allow_empty and wh.row_count(staging) == 0:
         raise ModelFailed("built empty")
     if model.unique_key:
-        key = ", ".join(model.unique_key)
-        dupes = wh.scalar(f"SELECT COUNT(*) FROM (SELECT {key} FROM {staging} GROUP BY ALL HAVING COUNT(*) > 1)")
-        if dupes:
-            raise ModelFailed(f"check 'unique ({key})' fails on {dupes} keys")
+        if dupes := repeated_keys(wh, model, staging):
+            raise ModelFailed(f"check 'unique ({', '.join(model.unique_key)})' fails on {dupes} keys")
     for what, condition in model.checks:
         bad = wh.scalar(f"SELECT COUNT(*) FROM {staging} WHERE {condition}")
         if bad:
@@ -282,6 +288,7 @@ def build(
         if last is None or last.date() < as_of:
             summary.stale_sources[source] = last
 
+    wh.drop_abandoned_staging()
     log_rows = []
     with bound(run_id=summary.run_id):
         for model in selected:
@@ -301,7 +308,9 @@ def build(
 def _build_model(
     wh: BaseWarehouse, model: Model, as_of: date, summary: BuildSummary, *, sql: Callable[..., str], full_refresh: bool
 ) -> dict:
-    staging = f"_stg_{model.name}"
+    # A name of its own: two builds may overlap (the schedule and one started by hand), and one must
+    # never check, merge or drop what the other staged.
+    staging = f"{STAGING_PREFIX}{model.name}_{secrets.token_hex(4)}"
     since = None if full_refresh else incremental_since(wh, model, as_of)
     try:
         wh.create_table_as(
@@ -318,6 +327,11 @@ def _build_model(
             columns = list(wh.columns(staging))
             if list(wh.columns(model.name)) != columns:
                 raise ModelFailed("the model's columns changed; rebuild it with full_refresh")
+            # The MERGE updates every copy of a repeated key, so a doubled target would stay doubled.
+            if dupes := repeated_keys(wh, model, model.name, since):
+                raise ModelFailed(
+                    f"the published table repeats {dupes} keys from {since}; rebuild it with full_refresh"
+                )
             with wh.transaction():
                 wh.execute(merge_sql(model, model.name, staging, columns, since))
             # Outside the transaction: BigQuery allows no DDL inside one.
@@ -333,7 +347,8 @@ def _build_model(
 
 
 def _drop_staging(wh: BaseWarehouse, staging: str) -> None:
-    # A leftover staging table is replaced by the next build; a failed drop must not stop the others.
+    # A leftover goes away by itself (`create_table_as`, `drop_abandoned_staging`); a failed drop must
+    # not stop the other models.
     try:
         wh.execute(f"DROP TABLE IF EXISTS {staging}")
     except Exception:

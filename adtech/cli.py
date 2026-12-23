@@ -41,7 +41,7 @@ from adtech.registry import ACCOUNTS_TABLE, write_accounts
 from adtech.sources.fake_apis import Platforms
 from adtech.sources.synthetic import World
 from adtech.transform.runner import build
-from adtech.warehouse import BaseWarehouse, Warehouse
+from adtech.warehouse import STAGING_PREFIX, BaseWarehouse, Warehouse
 
 # The synthetic world runs September to December 2026; this day is mid-flight for most lines.
 DEMO_TODAY = date(2026, 12, 1)
@@ -120,7 +120,7 @@ def print_report(wh: BaseWarehouse, today: date, out=None) -> None:
     layers: Counter = Counter()
     row_counts: Counter = Counter()
     for table in wh.tables():
-        if table.startswith("_stg_"):
+        if table.startswith(STAGING_PREFIX):
             continue
         layer = table.split("_", 1)[0]
         layers[layer] += 1

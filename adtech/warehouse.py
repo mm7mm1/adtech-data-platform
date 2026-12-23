@@ -26,6 +26,8 @@ log = logging.getLogger(__name__)
 
 Schema = Mapping[str, str]  # column -> DuckDB type
 LOADED_AT = "_loaded_at"
+# A model is built into a table with this prefix before it is checked and published.
+STAGING_PREFIX = "_stg_"
 _INSERT_CHUNK = 500
 
 
@@ -111,6 +113,10 @@ class BaseWarehouse(ABC):
         self, name: str, select: str, *, partition_by: str | None = None, cluster_by: Sequence[str] = ()
     ) -> None:
         """Build `name` from a SELECT, replacing it if it exists. Partitioning is a hint DuckDB ignores."""
+
+    @abstractmethod
+    def drop_abandoned_staging(self) -> None:
+        """Remove the staging tables of builds that died before their cleanup, if they do not expire by themselves."""
 
     @abstractmethod
     def fingerprint(self, table: str) -> str | None:
@@ -378,6 +384,12 @@ class Warehouse(BaseWarehouse):
         self, name: str, select: str, *, partition_by: str | None = None, cluster_by: Sequence[str] = ()
     ) -> None:
         self.execute(f"CREATE OR REPLACE TABLE {name} AS\n{select}")
+
+    def drop_abandoned_staging(self) -> None:
+        # One process writes a DuckDB file, so a staging table found when a build starts has no owner left.
+        for table in self.tables():
+            if table.startswith(STAGING_PREFIX):
+                self.execute(f"DROP TABLE {table}")
 
     @contextmanager
     def transaction(self) -> Iterator[None]:

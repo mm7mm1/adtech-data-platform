@@ -7,9 +7,10 @@ Each operation maps onto the statements in sql/bigquery/:
   the load table and, between BEGIN TRANSACTION and COMMIT TRANSACTION, deletes the window for the
   refetched accounts (the whole table for a snapshot) and inserts from the load table
   (bronze_replace_window.sql).
-- `append` (the run log, the build log): one load job with WRITE_APPEND.
-- `swap` (full models): a copy job with WRITE_TRUNCATE, then the staging table is dropped
-  (publish_gold_pacing.sql).
+- `append` (the run log, the build log): one load job with WRITE_APPEND, in the table's own schema.
+- `create_table_as` (staging tables): `CREATE OR REPLACE TABLE ... AS`, expiring after a day.
+- `swap` (full models): the staging table's expiry is cleared, a copy job with WRITE_TRUNCATE
+  publishes it, then it is dropped (publish_gold_pacing.sql).
 - `transaction()`: the DML executed inside it is sent as one script between BEGIN TRANSACTION and
   COMMIT TRANSACTION when the block ends; the incremental MERGE of silver goes through it
   (silver_media_daily_merge.sql). DDL inside it is refused, as BigQuery refuses it.
@@ -66,7 +67,7 @@ from sqlglot.errors import ErrorLevel
 from sqlglot.tokens import TokenType
 
 from adtech.errors import FailureClass, PlatformError, RetryPolicy, call_with_retries, classify, is_transient
-from adtech.warehouse import LOADED_AT, BaseWarehouse, Schema, Window, added_columns
+from adtech.warehouse import LOADED_AT, STAGING_PREFIX, BaseWarehouse, Schema, Window, added_columns
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -74,7 +75,6 @@ T = TypeVar("T")
 PLATFORM = "bigquery"
 # One dataset per layer, so IAM is granted per layer (infra/terraform/iam.tf).
 LAYERS = ("config", "bronze", "silver", "gold", "ops")
-STAGING_PREFIX = "_stg_"
 LOAD_PREFIX = "load_"
 DEFAULT_MAX_BYTES_BILLED = 10 * 1024**3
 DEFAULT_TIMEOUT = 600.0
@@ -83,8 +83,8 @@ PARTITION_COLUMNS = {"ops_run_log": "run_date", "ops_build_log": "as_of"}
 EARLIEST_DATE = "DATE '0001-01-01'"
 # Short waits: the client library already retries API calls; these cover a job that failed.
 DEFAULT_RETRY = RetryPolicy(attempts=4, base_delay=2.0, multiplier=3.0, max_delay=30.0, budget=120.0)
-# A load table left by a run that died before its cleanup goes away by itself.
-LOAD_TABLE_TTL = timedelta(days=1)
+# A load or staging table left by a run that died before its cleanup goes away by itself.
+TEMPORARY_TABLE_TTL = timedelta(days=1)
 DATASET_PREFIX = re.compile(r"[A-Za-z0-9_]*")
 
 QueryParameter = bigquery.ScalarQueryParameter | bigquery.ArrayQueryParameter
@@ -517,7 +517,7 @@ class BigQueryWarehouse(BaseWarehouse):
 
     def _expire(self, local: str) -> None:
         table = bigquery.Table(self.ref(local))
-        table.expires = datetime.now(UTC) + LOAD_TABLE_TTL
+        table.expires = datetime.now(UTC) + TEMPORARY_TABLE_TTL
         try:
             with boundary(f"expire {local}"):
                 self.client.update_table(table, ["expires"])
@@ -751,6 +751,16 @@ class BigQueryWarehouse(BaseWarehouse):
         )
 
     def swap(self, target: str, staging: str) -> None:
+        # A copy may carry the source's expiry along, and a published table must never expire: if this
+        # fails, nothing is published.
+        table = bigquery.Table(self.ref(staging))
+        table.expires = None
+
+        def keep() -> None:
+            with boundary(f"clear the expiry of {staging}"):
+                self.client.update_table(table, ["expires"])
+
+        self._retrying(keep, f"bigquery update {staging}", is_transient)
         # WRITE_TRUNCATE is applied when the job completes: readers see the old table or the new one.
         config = bigquery.CopyJobConfig(
             write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
@@ -781,7 +791,13 @@ class BigQueryWarehouse(BaseWarehouse):
             ddl += f"\nPARTITION BY {partition_by}"
         if cluster_by:
             ddl += f"\nCLUSTER BY {', '.join(cluster_by)}"
+        if name.startswith(STAGING_PREFIX):
+            hours = TEMPORARY_TABLE_TTL // timedelta(hours=1)
+            ddl += f"\nOPTIONS (expiration_timestamp = TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL {hours} HOUR))"
         self._run(f"{ddl}\nAS {statement.sql}")
+
+    def drop_abandoned_staging(self) -> None:
+        """Nothing to do: `create_table_as` gives them an expiry, and those of a build still running look the same."""
 
     @contextmanager
     def transaction(self) -> Iterator[None]:

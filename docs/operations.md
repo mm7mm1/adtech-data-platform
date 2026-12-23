@@ -7,6 +7,10 @@ against BigQuery. The production equivalents assume the Terraform reference name
 job `collect-<source>`, region `us-central1`) and are written down, not tested against a live
 project.
 
+On BigQuery a command runs for the real date and stamps its rows with the time it runs, in the time
+zone of the shell. The jobs run in `var.time_zone`, so set the same zone before typing one:
+`export TZ=Europe/Warsaw`. Locally, without `ADTECH_CLOCK=system`, commands run for the demo's date.
+
 ## What a run leaves behind
 
 | Signal | Where | Content |

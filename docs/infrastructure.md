@@ -46,8 +46,9 @@ Choices worth knowing:
 - **Two alerts.** A log-based alert on the pipeline's ERROR events, and one on Cloud Run's count of
   failed executions, which fires when a job crashes, is killed for memory or times out without
   writing a pipeline log line.
-- **The real date.** The jobs set `ADTECH_CLOCK=system` and `TZ`; without it the CLI runs on the
-  synthetic calendar so local demos stay reproducible.
+- **The real date.** The jobs set `ADTECH_CLOCK=system` and `TZ`. On BigQuery the CLI uses the real
+  date and time even without the variable, so a command typed in a shell matches the jobs; on
+  DuckDB without it the CLI runs on the synthetic calendar, so local demos stay reproducible.
 
 ## CI
 

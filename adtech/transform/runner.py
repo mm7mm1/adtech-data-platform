@@ -28,9 +28,10 @@ import logging
 import secrets
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from adtech.context import BUILD_TIMES
 from adtech.logging_setup import bound
 from adtech.monitoring.runlog import BUILD_LOG, RUN_LOG, record_build
 from adtech.warehouse import STAGING_PREFIX, BaseWarehouse
@@ -39,6 +40,10 @@ log = logging.getLogger(__name__)
 
 SQL_DIR = Path(__file__).parent / "sql"
 FULL_HISTORY = date(1970, 1, 1)
+# A run's log row becomes readable some time after its stamp (on BigQuery it is a load job), and the
+# jobs' clocks differ a little. Runs stamped this long before the last build are read again: merging
+# a window twice changes nothing, missing it leaves silver short for good.
+LOG_LAG = timedelta(minutes=15)
 
 
 @dataclass(frozen=True)
@@ -214,7 +219,7 @@ def incremental_since(wh: BaseWarehouse, model: Model, as_of: date) -> date | No
     earliest = wh.scalar(
         f"SELECT MIN(window_start) FROM {RUN_LOG} WHERE account_id IS NULL AND status IN ('succeeded', 'partial') "
         f"AND collector IN ({placeholders}) AND _loaded_at >= ?",
-        [*spec.collectors, last_built],
+        [*spec.collectors, last_built - LOG_LAG],
     )
     since = as_of - timedelta(days=spec.lookback_days)
     return min(since, earliest) if earliest else since
@@ -276,7 +281,9 @@ def build(
 ) -> BuildSummary:
     validate_registry(models)
     selected = with_upstream(only, models) if only else list(models)
-    built_at = built_at or datetime.combine(as_of, time(8, 25))
+    # The time the build starts, not ends: a run that finishes meanwhile may be missing from what the
+    # models read, and the next build finds it only by a stamp later than this one.
+    built_at = built_at or datetime.combine(as_of, BUILD_TIMES[0])
     # Two builds with one stamp leave "the latest build" undefined for the watchdog and for the
     # next incremental window, so a build never takes a stamp at or before the last one.
     last_build = wh.last_loaded(BUILD_LOG)

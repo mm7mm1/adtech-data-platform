@@ -156,8 +156,11 @@ looks that far back.
 
 **Decision.** An incremental model rebuilds from the earlier of its lookback and the earliest window
 any source collector wrote since its last successful build, read from `ops_run_log` and
-`ops_build_log`. It merges in one transaction with a windowed `NOT MATCHED BY SOURCE` delete. A
-change to its `config_*` inputs, fingerprinted in the build log, forces a full rebuild.
+`ops_build_log`. "Since" compares two clock readings: a build is stamped when it starts and a run
+when its log row is written, so a run that finishes while a build is reading is found by the next
+one; runs logged up to 15 minutes before the last build are read again as well. The slice is merged
+in one transaction with a windowed `NOT MATCHED BY SOURCE` delete. A change to its `config_*` inputs,
+fingerprinted in the build log, forces a full rebuild.
 
 **Cost.** The run log becomes part of the build's correctness, not only its observability: a
 lost run-log row means a narrower rebuild. A full refresh is the recovery, and a test checks that

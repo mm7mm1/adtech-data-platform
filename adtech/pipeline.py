@@ -11,10 +11,10 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 
 from adtech.collectors import AccountCollector, Collector, RunSummary, build_collectors
-from adtech.context import BACKFILL, RETRY, RunContext
+from adtech.context import BACKFILL, BUILD_TIMES, RETRY, RunContext
 from adtech.errors import PlatformError, classify
 from adtech.logging_setup import bound
 from adtech.monitoring.runlog import record_run
@@ -25,9 +25,6 @@ from adtech.transform.runner import BuildSummary, build
 from adtech.warehouse import BaseWarehouse
 
 log = logging.getLogger(__name__)
-
-# Silver and gold are built after the morning run and again after the retry run.
-BUILD_TIMES = (time(8, 25), time(11, 25))
 
 
 def no_sleep(_: float) -> None:
@@ -112,6 +109,7 @@ def backfill(
     end: date,
     *,
     today: date,
+    clock: Callable[[], datetime] | None = None,
     chunk_days: int = 7,
     accounts: Iterable[str] | None = None,
     accept_empty: Iterable[str] = (),
@@ -122,6 +120,7 @@ def backfill(
     whole chunks done and the rest untouched, and running it again is safe:
     the same chunks are rewritten with the same rows. Accounts that fail in a
     chunk keep their rows there and are listed in the result and the run log.
+    Each chunk is stamped by `clock` as it runs; without one, with the simulated slot.
     """
     if not start <= end < today:
         raise ValueError(f"backfill range {start}..{end} must end before {today}")
@@ -129,7 +128,7 @@ def backfill(
     chunk_start = start
     while chunk_start <= end:
         chunk_end = min(chunk_start + timedelta(days=chunk_days - 1), end)
-        ctx = RunContext(today, BACKFILL, accept_empty=frozenset(accept_empty))
+        ctx = RunContext(today, BACKFILL, accept_empty=frozenset(accept_empty), clock=clock)
         summary, error = run_collector(collector, ctx, strict_log=True, window=(chunk_start, chunk_end), only=accounts)
         if error is not None:
             result.failed[f"{collector.name} {chunk_start}..{chunk_end}"] = error

@@ -15,12 +15,13 @@ is a public, synthetic reconstruction and must not touch real APIs or create bil
 - **The Terraform stack is not ready to apply.** The jobs write to BigQuery
   (`ADTECH_WAREHOUSE=bigquery`, enforced by a module validation and by the CLI, which refuses DuckDB
   on Cloud Run), so data outlives an execution, and all seven collectors are deployed. But they would
-  load synthetic data from the fake APIs, and the account registry has to be seeded once by someone
+  load synthetic data from the fake APIs (September to December 2026, nothing after), and the account registry has to be seeded once by someone
   allowed to write the `config` dataset (`adtech seed-registry`), which the collectors may only read.
 - **Migration reconciliation runs on DuckDB only.** It attaches the derived legacy schema next to
   the new one inside DuckDB; `migration-demo` refuses `--warehouse bigquery` (exit 2).
 - **No orchestration beyond the schedule.** The build runs at fixed times after the collectors;
-  it does not wait for them. A late collector is picked up by the 11:25 build or the next day's.
+  it does not wait for them. A late collector is picked up by the 11:25 build or the next day's,
+  because a run is stamped when it ends and a build when it starts.
 
 ## Simulated, with known gaps
 
@@ -77,11 +78,15 @@ is a public, synthetic reconstruction and must not touch real APIs or create bil
   `DOUBLE` up to v1.0.0 and is `DECIMAL` since, so a warehouse built with that version needs the
   migration.
 - **On BigQuery a few reads scan a whole column.** `last_loaded` reads `_loaded_at` across every
-  partition of a bronze table (8 bytes a row, capped by `maximum_bytes_billed`); freshness reads
+  partition of a bronze table or a log (8 bytes a row, capped by `maximum_bytes_billed`); freshness reads
   partition metadata instead. Silver tables the adapter creates do not require a partition filter,
   because gold reads all of silver; `sql/bigquery/ddl.sql` declares one on `silver.media_daily`,
   which the gold models would fail against.
-- **Pipeline stamps are naive wall-clock times.** BigQuery stores `_loaded_at` as a `TIMESTAMP` of
+- **Pipeline stamps are naive wall-clock times.** They are local time in the zone of `TZ`, which the
+  jobs set; a command started by hand needs the same `TZ`. A run-log row is never stamped at or
+  before an earlier one, so a shell in another zone cannot reorder outcomes, but bronze `_loaded_at`
+  then shows that shell's time. Simulated days (`demo`, `scenarios`, any DuckDB run without
+  `ADTECH_CLOCK=system`) carry the hours of the schedule instead. BigQuery stores `_loaded_at` as a `TIMESTAMP` of
   that value read as UTC, and the adapter strips the zone when reading it back; ad-hoc queries in
   BigQuery see the scheduler's local time labelled UTC.
 - **The retry budget is per call.** A report that polls for long counts as one call; the job timeout

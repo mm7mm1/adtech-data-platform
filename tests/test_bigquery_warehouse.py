@@ -978,6 +978,16 @@ def test_a_failed_job_is_submitted_once_by_the_real_client(monkeypatch):
     assert len(submitted) == 1
 
 
+def test_a_build_on_bigquery_is_for_the_real_date(monkeypatch):
+    client = FakeClient()
+    bigquery_env(monkeypatch, client)
+    monkeypatch.delenv("ADTECH_CLOCK", raising=False)
+    cli.main(["build"])
+    (log,) = [load for load in client.loads if load.destination == "ops.build_log"]
+    assert {r["as_of"] for r in log.rows} == {date.today().isoformat()}
+    assert all(r["_loaded_at"].startswith(date.today().isoformat()) for r in log.rows)
+
+
 def test_the_environment_selects_bigquery(monkeypatch):
     client = FakeClient()
     made: dict[str, Any] = {}

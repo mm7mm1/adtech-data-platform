@@ -4,11 +4,14 @@ from datetime import date, timedelta
 
 import pytest
 
-from adtech.errors import PlatformError
+from adtech.collectors import build_collectors
+from adtech.context import RunContext
+from adtech.errors import FailureClass, PlatformError
 from adtech.monitoring.health import failed_builds, health_check, stale_accounts
-from adtech.pipeline import run_day, simulate
+from adtech.monitoring.runlog import unresolved_accounts
+from adtech.pipeline import no_sleep, run_collector, run_day, simulate
 from adtech.registry import ACCOUNTS_TABLE
-from adtech.sources.fake_apis import Always, FaultInjector, emptied
+from adtech.sources.fake_apis import Always, FaultInjector, Platforms, emptied
 from adtech.sources.synthetic import World
 from adtech.transform.runner import build
 from adtech.warehouse import Warehouse
@@ -49,6 +52,22 @@ def test_an_account_empty_for_longer_than_its_window_does_not_go_quiet(primed):
         run_day(wh, world, day, faults=faults, retry_faults=faults, build_models=False)
         kinds = {a.kind for a in health_check(wh, day) if a.subject == "meta"}
         assert kinds & {"stale_accounts", "silent_accounts"}, f"no alert for the empty account on {day}"
+
+
+def test_the_last_of_several_runs_in_one_slot_is_the_outcome(primed):
+    wh, world, account = primed
+
+    def rerun(down: bool) -> None:
+        error = PlatformError("meta", 190, "expired", kind=FailureClass.AUTH)
+        faults = FaultInjector({("meta", account): Always(error)}) if down else None
+        meta = next(
+            c for c in build_collectors(wh, Platforms.fake(world, D, faults), sleep=no_sleep) if c.name == "meta"
+        )
+        run_collector(meta, RunContext(D))
+
+    for down in (True, False, True, False):  # the same day and mode, so the same scheduled stamp
+        rerun(down)
+        assert unresolved_accounts(wh, "meta", D) == ({account} if down else set())
 
 
 def test_a_deactivated_account_is_not_reported_stale(primed):

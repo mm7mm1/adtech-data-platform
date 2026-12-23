@@ -15,6 +15,8 @@ adtech init-warehouse --warehouse bigquery --project dev-project --dataset-prefi
 collect, backfill, build, health, status, freshness, report and seed-registry run on DuckDB (--db)
 or on BigQuery (--warehouse bigquery --project ..., or ADTECH_WAREHOUSE=bigquery and ADTECH_BQ_PROJECT).
 On Cloud Run they refuse DuckDB: the job's file system goes away with the job, and the data with it.
+On BigQuery, and anywhere with ADTECH_CLOCK=system, a run is for today's date and stamps its rows with
+the time it runs, both in the time zone of TZ; otherwise it is on the synthetic calendar.
 """
 
 from __future__ import annotations
@@ -25,7 +27,8 @@ import logging
 import os
 import sys
 from collections import Counter
-from datetime import date
+from collections.abc import Callable
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -75,12 +78,25 @@ def on_cloud_run() -> str | None:
     return next((name for name in CLOUD_RUN_VARIABLES if os.environ.get(name)), None)
 
 
-def default_today(command: str) -> date:
-    # Deployed jobs set ADTECH_CLOCK=system so the schedule processes the real date (in the TZ the
-    # job sets); local runs stay on the synthetic calendar so every demo is reproducible.
+def wall_clock() -> datetime:
+    """Local time without a zone, which is what every stamp in the warehouse is; the jobs set TZ."""
+    return datetime.now()
+
+
+def run_clock(args) -> Callable[[], datetime] | None:
+    """The clock of a real run, or None on the synthetic calendar, where every replay is reproducible.
+
+    A BigQuery warehouse is always on real time: a command typed in an operator's shell, without the
+    environment of the jobs, must not check or rebuild it as of the demo's date.
+    """
+    real = args.warehouse == BIGQUERY or os.environ.get("ADTECH_CLOCK") == "system"
+    return wall_clock if real else None
+
+
+def default_today(command: str, clock: Callable[[], datetime] | None) -> date:
     if command == "migration-demo":
         return MIGRATION_TODAY
-    return date.today() if os.environ.get("ADTECH_CLOCK") == "system" else DEMO_TODAY
+    return clock().date() if clock else DEMO_TODAY
 
 
 def open_warehouse(args) -> BaseWarehouse:
@@ -216,7 +232,7 @@ def cmd_demo(args) -> int:
 def cmd_collect(args) -> int:
     wh = open_warehouse(args)
     world = World(seed=args.seed, n_advertisers=args.advertisers)
-    ctx = RunContext(args.today, args.mode, accept_empty=frozenset(args.accept_empty or ()))
+    ctx = RunContext(args.today, args.mode, accept_empty=frozenset(args.accept_empty or ()), clock=args.clock)
     if args.warehouse == DUCKDB:
         # On BigQuery the registry belongs to the people who edit it (and the collectors may only
         # read the config dataset); `seed-registry` writes the synthetic one once.
@@ -231,7 +247,7 @@ def cmd_backfill(args) -> int:
     wh = open_warehouse(args)
     world = World(seed=args.seed, n_advertisers=args.advertisers)
     if args.warehouse == DUCKDB:
-        ensure_registry(wh, world, RunContext(args.today))
+        ensure_registry(wh, world, RunContext(args.today, clock=args.clock))
     collectors = {
         c.name: c
         for c in build_collectors(wh, Platforms.fake(world, args.today), sleep=no_sleep)
@@ -246,6 +262,7 @@ def cmd_backfill(args) -> int:
         args.start,
         args.end,
         today=args.today,
+        clock=args.clock,
         chunk_days=args.chunk_days,
         accounts=args.accounts,
         accept_empty=args.accept_empty or (),
@@ -255,7 +272,14 @@ def cmd_backfill(args) -> int:
 
 
 def cmd_build(args) -> int:
-    return 0 if build(open_warehouse(args), args.today, only=args.tables, full_refresh=args.full_refresh).ok else 1
+    summary = build(
+        open_warehouse(args),
+        args.today,
+        only=args.tables,
+        full_refresh=args.full_refresh,
+        built_at=args.clock() if args.clock else None,
+    )
+    return 0 if summary.ok else 1
 
 
 def cmd_health(args) -> int:
@@ -407,7 +431,7 @@ def cmd_seed_registry(args) -> int:
         return 0
     world = World(seed=args.seed, n_advertisers=args.advertisers)
     rows = world.registry_rows()
-    write_accounts(wh, rows, loaded_at=RunContext(args.today).loaded_at)
+    write_accounts(wh, rows, loaded_at=RunContext(args.today, clock=args.clock).loaded_at)
     print(f"{ACCOUNTS_TABLE}: {len(rows)} synthetic accounts written")
     return 0
 
@@ -429,7 +453,8 @@ def parser() -> argparse.ArgumentParser:
         "--today",
         type=date.fromisoformat,
         default=None,
-        help=f"the day the runs run on (default: {DEMO_TODAY}; the real date with ADTECH_CLOCK=system)",
+        help=f"the day the runs run on (default: the real date on BigQuery or with ADTECH_CLOCK=system, "
+        f"else {DEMO_TODAY})",
     )
     common.add_argument("--seed", type=int, default=7)
     common.add_argument("--advertisers", type=int, default=5)
@@ -517,8 +542,13 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    args.clock = run_clock(args)
     if args.today is None:
-        args.today = default_today(args.command)
+        args.today = default_today(args.command, args.clock)
+    elif args.clock and args.today > args.clock().date():
+        # Rows stamped now would look a day old to every check made as of that day.
+        print(f"--today {args.today} has not come yet", file=sys.stderr)
+        return 2
     setup_logging(json_lines=args.json_logs)
     if args.warehouse == DUCKDB:
         if variable := on_cloud_run():

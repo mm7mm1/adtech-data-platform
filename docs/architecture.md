@@ -87,10 +87,13 @@ An incremental model rebuilds only from `since`: the earlier of `as_of - lookbac
 earliest `window_start` that any run of its source collectors wrote since the model's last
 successful build (read from `ops_run_log` and `ops_build_log`). A backfill of last month therefore
 pulls silver back to last month without anyone passing a date. The result is staged, checked and
-merged in one transaction; `WHEN NOT MATCHED BY SOURCE` deletes only rows on or after `since`. With
-no build log or no target table the model is built in full, and also when its `config_*` inputs
-(the account registry) changed since the last build: a registry edit rewrites rows of any age,
-which no collector window describes. The build log keeps a fingerprint of those inputs for that.
+merged in one transaction; `WHEN NOT MATCHED BY SOURCE` deletes only rows on or after `since`. A run
+is stamped when it ends and a build when it starts, so a run that ends during a build counts for the
+next one.
+
+With no build log or no target table the model is built in full, and also when its `config_*` inputs
+(the account registry) changed since the last build: a registry edit rewrites rows of any age, which
+no collector window describes. The build log keeps a fingerprint of those inputs for that.
 `adtech build --full-refresh` forces a full build. A test checks that an incremental build equals
 a full rebuild.
 

@@ -1,10 +1,16 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pytest
 
+from adtech import cli
 from adtech.cli import main
+from adtech.collectors import build_collectors
+from adtech.context import RunContext
 from adtech.monitoring.freshness import FreshnessCheck, lagging_tables
-from adtech.pipeline import simulate
+from adtech.pipeline import collect, no_sleep, simulate
+from adtech.sources.fake_apis import Platforms
+from adtech.sources.synthetic import World
+from adtech.warehouse import Warehouse
 
 TODAY = date(2026, 10, 20)
 
@@ -84,6 +90,102 @@ def test_duckdb_is_refused_on_cloud_run(tmp_path, monkeypatch, capsys, variable,
     assert main([command, "--db", str(db)]) == 2
     assert not db.exists()
     assert f"{variable} is set: this is Cloud Run" in capsys.readouterr().out
+
+
+@pytest.fixture
+def real_clock(monkeypatch):
+    """Deployed jobs run on the system clock; this one is set by the test."""
+    now = {"at": datetime(2026, 10, 20, 7)}
+    monkeypatch.setenv("ADTECH_CLOCK", "system")
+    monkeypatch.setattr(cli, "wall_clock", lambda: now["at"])
+    return now
+
+
+def test_a_run_started_by_hand_after_the_build_reaches_the_next_build(tmp_path, real_clock):
+    db = str(tmp_path / "late.duckdb")
+    size = ["--seed", "11", "--advertisers", "2"]
+    small, start = World(seed=11, n_advertisers=2), TODAY - timedelta(days=12)
+    wh = Warehouse(db)
+    simulate(wh, small, today=start, days=3, with_incident=False)
+    for offset in range(1, 12):  # Meta's schedule is paused; everything else runs and builds
+        day = start + timedelta(days=offset)
+        others = [c for c in build_collectors(wh, Platforms.fake(small, day), sleep=no_sleep) if c.name != "meta"]
+        collect(others, RunContext(day))
+    wh.close()
+
+    def adtech(at, *args):
+        real_clock["at"] = datetime.combine(TODAY, at)
+        assert main([*args, "--today", str(TODAY), "--db", db, *size]) == 0
+
+    others = ["media_plan", "fx_rates", "google_ads", "tiktok", "dv360", "cm360"]
+    adtech(datetime(2026, 1, 1, 7).time(), "collect", "--only", *others)
+    adtech(datetime(2026, 1, 1, 8, 25).time(), "build")
+    adtech(datetime(2026, 1, 1, 9, 40).time(), "collect", "--only", "meta")  # catches up over the pause
+    adtech(datetime(2026, 1, 1, 11, 25).time(), "build")
+
+    wh = Warehouse(db)
+    try:
+        assert wh.last_loaded("bronze_meta_campaign_daily") == datetime(2026, 10, 20, 9, 40)
+        built = wh.query("SELECT DISTINCT _loaded_at AS at FROM ops_build_log WHERE as_of = ? ORDER BY 1", [TODAY])
+        assert [r["at"] for r in built] == [datetime(2026, 10, 20, 8, 25), datetime(2026, 10, 20, 11, 25)]
+        bronze = wh.query("SELECT date, SUM(spend) AS v FROM bronze_meta_campaign_daily GROUP BY 1 ORDER BY 1")
+        silver = (
+            "SELECT date, SUM(cost_local) AS v FROM silver_media_daily WHERE platform = 'meta' GROUP BY 1 ORDER BY 1"
+        )
+        assert wh.query(silver) == bronze
+    finally:
+        wh.close()
+
+
+@pytest.mark.parametrize("minutes", [1, -5], ids=["logged during the build", "logged just before it"])
+def test_a_run_a_build_may_have_missed_reaches_the_next_one(wh, world, minutes):
+    from adtech.transform.runner import build, render
+
+    simulate(wh, world, today=TODAY, days=3, with_incident=False)
+    started = datetime(2026, 10, 20, 12)
+    old = TODAY - timedelta(days=30)
+
+    def log_a_backfill() -> None:
+        from adtech.monitoring.runlog import RUN_LOG, RUN_LOG_SCHEMA
+
+        row = dict.fromkeys(RUN_LOG_SCHEMA)
+        row.update(run_id="late", run_date=TODAY, collector="meta", mode="backfill", status="succeeded")
+        row.update(window_start=old, window_end=old)
+        wh.append(RUN_LOG, RUN_LOG_SCHEMA, [row], loaded_at=started + timedelta(minutes=minutes))
+
+    def sql(model, as_of, since):
+        if model.name == "gold_pacing":  # silver is merged already, so this build did not see the row
+            log_a_backfill()
+        return render(model, as_of, since)
+
+    assert build(wh, TODAY, built_at=started, sql=sql).ok
+    assert build(wh, TODAY, built_at=started + timedelta(hours=1)).since["silver_media_daily"] == old
+
+
+def test_the_log_row_is_stamped_when_the_run_ends(wh, world, registry):
+    from adtech.monitoring.runlog import RUN_LOG
+
+    ticks = iter(datetime(2026, 10, 20, 9, minute) for minute in range(60))
+    ctx = RunContext(TODAY, clock=lambda: next(ticks))
+    meta = next(c for c in build_collectors(wh, Platforms.fake(world, TODAY), sleep=no_sleep) if c.name == "meta")
+    assert not collect([meta], ctx).failed
+    assert ctx.loaded_at == wh.last_loaded("bronze_meta_campaign_daily")
+    assert wh.last_loaded(RUN_LOG) > ctx.loaded_at
+
+
+def test_a_day_that_has_not_come_yet_is_refused(tmp_path, real_clock, capsys):
+    db = tmp_path / "x.duckdb"
+    assert main(["build", "--today", "2026-10-21", "--db", str(db)]) == 2
+    assert "has not come yet" in capsys.readouterr().err and not db.exists()
+
+
+def test_the_demo_date_is_for_duckdb_only(monkeypatch):
+    from argparse import Namespace
+
+    monkeypatch.delenv("ADTECH_CLOCK", raising=False)
+    monkeypatch.setattr(cli, "wall_clock", lambda: datetime(2026, 12, 23, 9))
+    dates = {w: cli.default_today("build", cli.run_clock(Namespace(warehouse=w))) for w in ("duckdb", "bigquery")}
+    assert dates == {"duckdb": cli.DEMO_TODAY, "bigquery": date(2026, 12, 23)}
 
 
 def test_init_warehouse_is_for_bigquery_only(tmp_path, monkeypatch):

@@ -109,8 +109,13 @@ nothing in this repository has done it):
 ```bash
 pip install -e '.[bigquery]'
 export ADTECH_WAREHOUSE=bigquery ADTECH_BQ_PROJECT=<dev project> ADTECH_BQ_LOCATION=EU ADTECH_BQ_DATASET_PREFIX=dev_
-adtech init-warehouse && adtech seed-registry && adtech collect && adtech build && adtech health
+adtech init-warehouse && adtech seed-registry
+day=2026-12-01
+adtech collect --today $day && adtech build --today $day && adtech health --today $day
 ```
+
+On BigQuery the default day is the real date; the synthetic sources have data for September to
+December 2026 only, hence `--today`.
 
 [infra/terraform/README.md](infra/terraform/README.md) describes the scheduled deployment.
 

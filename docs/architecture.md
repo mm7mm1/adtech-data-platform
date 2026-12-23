@@ -147,12 +147,12 @@ with a failure class, so the run log and the alerts classify a warehouse failure
 |---|---|---|
 | Window rewrite | `DELETE` + `INSERT` in one transaction | A load job into `ops.load_<table>_<token>` (this write's own, expiring after a day), then an `ASSERT` on its row count and `DELETE` + `INSERT ... SELECT` in one multi-statement transaction; the `DELETE` filters `date` with parameters so it prunes partitions |
 | Concurrent writers | One writing process per file | Two mutating transactions on one table: one aborts and is rolled back. One Cloud Run task per collector avoids it; when it happens anyway the adapter reruns the aborted script, and fails the run loudly if the retries run out |
-| Retries | none inside the warehouse | Idempotent jobs on any transient error; appends, `transaction()` and DML only when BigQuery refused them (rate limit, concurrent-update abort); a timed-out job is cancelled first |
+| Retries | none inside the warehouse | Idempotent jobs on any transient error; appends, `transaction()` and DML only when BigQuery refused them (rate limit, concurrent-update abort); a timed-out job is cancelled first. The client library's own job retry is off (`job_retry=None`), so this is the only policy |
 | Schema evolution | A writer's new column: `ALTER TABLE ... ADD COLUMN`; a dropped or retyped one: refused | A writer's new column: a `NULLABLE` field appended through the tables API; a dropped or retyped one: refused. Both point at docs/operations.md, "Changing a bronze schema" |
 | Datasets | the file | Created by Terraform (or `adtech init-warehouse` in a dev project); each command checks the ones it uses exist in `ADTECH_BQ_LOCATION` before writing |
 | Incremental MERGE | `MERGE ... WHEN NOT MATCHED BY SOURCE AND t.date >= since THEN DELETE` | Same syntax; without the constant date filter the `BY SOURCE` branch scans the whole target |
 | Publication | `CREATE OR REPLACE` inside a transaction | DDL is not allowed in a transaction on permanent tables; the staging table is built by `CREATE OR REPLACE TABLE ... AS`, then published with a `WRITE_TRUNCATE` copy job, which is atomic |
-| Log tables | `INSERT` in a transaction | One `WRITE_APPEND` load job |
+| Log tables | `INSERT` in a transaction | One `WRITE_APPEND` load job, with the table's own fields and modes |
 | Money | `DECIMAL(18,6)` | `NUMERIC` (precision 38, scale 9) |
 | Checks | Queries that must return zero rows | The same queries on the staging table, before anything is published (`sql/bigquery/` shows the `ASSERT` form) |
 | Cost guard | none | Bronze tables require a partition filter, so every bronze read in the models filters `date`; `maximum_bytes_billed` on every query job (`--max-bytes-billed`, 10 GiB by default); labels `step` and `model` for `monitoring/cost_by_step.sql` |

@@ -71,9 +71,11 @@ is a public, synthetic reconstruction and must not touch real APIs or create bil
   table as nullable, on DuckDB (`ALTER TABLE ... ADD COLUMN`) and on BigQuery (a `NULLABLE` field
   appended through the tables API), and logged as `schema_evolved`; older rows read `NULL`. A
   dropped or retyped column is refused before anything is written, naming the migration in
-  docs/operations.md, "Changing a bronze schema". Types are compared, not modes, so the `REQUIRED`
-  columns of the Terraform tables match. This branch changed FX and media-plan money from `DOUBLE`
-  to `DECIMAL`, so a warehouse built before it needs that migration.
+  docs/operations.md, "Changing a bronze schema". Types are compared, not modes: the Terraform tables
+  declare some columns `REQUIRED`, those the adapter creates none. An append is loaded with the
+  table's own modes, because BigQuery refuses a load that relaxes one. FX and media-plan money was
+  `DOUBLE` up to v1.0.0 and is `DECIMAL` since, so a warehouse built with that version needs the
+  migration.
 - **On BigQuery a few reads scan a whole column.** `last_loaded` reads `_loaded_at` across every
   partition of a bronze table (8 bytes a row, capped by `maximum_bytes_billed`); freshness reads
   partition metadata instead. Silver tables the adapter creates do not require a partition filter,

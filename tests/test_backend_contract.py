@@ -13,6 +13,7 @@ BigQuery is what tests/integration/test_bigquery_live.py checks, when someone ru
 from __future__ import annotations
 
 import functools
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -343,6 +344,39 @@ def test_a_writer_that_keeps_losing_fails_loudly_and_keeps_the_rival_rows(backen
     assert isinstance(error, PlatformError) and "concurrent update" in str(error)
     assert rows(wh, META) == before
     assert [name for name in ours.expiring("ops") if name.startswith("load_")] == []  # its load table is gone
+
+
+def terraform_tables() -> dict[str, list[dict[str, str]]]:
+    """`dataset.table` -> its columns, from the tables Terraform creates before the first run."""
+    text = (Path(__file__).parent.parent / "infra" / "terraform" / "bigquery.tf").read_text()
+    found = {}
+    for block in text.split('resource "google_bigquery_table"')[1:]:
+        dataset, table = re.findall(r'layer\["(\w+)"\]', block)[0], re.findall(r'table_id\s*=\s*"(\w+)"', block)[0]
+        columns = re.findall(r'\{ name = "(\w+)", type = "(\w+)", mode = "(\w+)" \}', block)
+        found[f"{dataset}.{table}"] = [dict(zip(("name", "type", "mode"), c, strict=True)) for c in columns]
+    return found
+
+
+def test_a_day_runs_on_the_tables_terraform_creates(backend):
+    if backend.name == "duckdb":
+        pytest.skip("Terraform creates BigQuery tables")
+    from google.cloud import bigquery
+
+    wh = backend.open()
+    declared = terraform_tables()
+    assert set(declared) == {"bronze.meta_campaign_daily", "ops.run_log"}
+    for name, columns in declared.items():
+        table = bigquery.Table(
+            f"{PROJECT}.{name}", schema=[bigquery.SchemaField(c["name"], c["type"], mode=c["mode"]) for c in columns]
+        )
+        table.time_partitioning = bigquery.TimePartitioning(field="run_date" if name.startswith("ops") else "date")
+        table.require_partition_filter = name.startswith("bronze")
+        backend.client.create_table(table)
+    clean_history(wh, world())
+    assert state(wh) == reference(clean_history)
+    assert wh.scalar(f"SELECT COUNT(*) FROM {RUN_LOG} WHERE run_date = ?", [DAY]) > 0
+    modes = {f.name: f.mode for f in backend.client.get_table(wh.ref(RUN_LOG)).schema}  # type: ignore[attr-defined]
+    assert modes == {c["name"]: c["mode"] for c in declared["ops.run_log"]}
 
 
 SCHEMA_V1 = {"date": "DATE", "account_id": "VARCHAR", "clicks": "BIGINT"}

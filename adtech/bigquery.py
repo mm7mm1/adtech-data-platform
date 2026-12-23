@@ -477,7 +477,9 @@ class BigQueryWarehouse(BaseWarehouse):
 
         def attempt() -> list[dict[str, Any]]:
             with boundary("query"):
-                job = self.client.query(sql, job_config=config, location=self.location)
+                # Without job_retry=None the client resubmits a failed job on its own, for up to 40 minutes
+                # and also where a rerun could write twice; `retry` below is the one retry policy.
+                job = self.client.query(sql, job_config=config, location=self.location, job_retry=None)
                 result = self._wait(job)
                 return [{key: _from_bigquery(value) for key, value in row.items()} for row in result]
 
@@ -486,16 +488,18 @@ class BigQueryWarehouse(BaseWarehouse):
     def _load(
         self,
         local: str,
-        schema: Schema,
+        fields: Sequence[bigquery.SchemaField],
         rows: Sequence[Mapping[str, Any]],
         *,
         write_disposition: str,
         create_disposition: str,
         retry: Callable[[BaseException], bool] | None,
     ) -> None:
-        payload = "".join(json.dumps({c: _json_value(row[c]) for c in schema}) + "\n" for row in rows).encode()
+        payload = "".join(
+            json.dumps({f.name: _json_value(row[f.name]) for f in fields}) + "\n" for row in rows
+        ).encode()
         config = bigquery.LoadJobConfig(
-            schema=[bigquery.SchemaField(column, bigquery_type(kind)) for column, kind in schema.items()],
+            schema=list(fields),
             source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
             write_disposition=write_disposition,
             create_disposition=create_disposition,
@@ -643,8 +647,8 @@ class BigQueryWarehouse(BaseWarehouse):
     def ensure_table(self, name: str, schema: Schema) -> None:
         self._ensure(name, schema)
 
-    def _ensure(self, name: str, schema: Schema, cluster_by: Sequence[str] = ()) -> list[str]:
-        """Create the table, or add the writer's new columns as NULLABLE; the table's columns in its order."""
+    def _ensure(self, name: str, schema: Schema, cluster_by: Sequence[str] = ()) -> list[bigquery.SchemaField]:
+        """Create the table, or add the writer's new columns as NULLABLE; returns the live table's own fields."""
         wanted = {column: bigquery_type(kind) for column, kind in {**schema, LOADED_AT: "TIMESTAMP"}.items()}
         table = self._table(name)
         if table is not None:
@@ -655,14 +659,14 @@ class BigQueryWarehouse(BaseWarehouse):
                 # existing rows read NULL and no reader loses a column.
                 table.schema = [*table.schema, *(bigquery.SchemaField(c, wanted[c], mode="NULLABLE") for c in added)]
                 with boundary(f"add {', '.join(added)} to {name}"):
-                    self.client.update_table(table, ["schema"])
+                    table = self.client.update_table(table, ["schema"])
                 log.warning(
                     "%s: added %s as nullable",
                     name,
                     ", ".join(f"{c} {wanted[c]}" for c in added),
                     extra={"event": "schema_evolved", "table": name, "columns": added},
                 )
-            return [*actual, *added]
+            return list(table.schema)
         new = bigquery.Table(
             self.ref(name), schema=[bigquery.SchemaField(column, kind) for column, kind in wanted.items()]
         )
@@ -674,8 +678,7 @@ class BigQueryWarehouse(BaseWarehouse):
         if cluster_by:
             new.clustering_fields = list(cluster_by)
         with boundary(f"create {name}"):
-            self.client.create_table(new, exists_ok=True)
-        return list(wanted)
+            return list(self.client.create_table(new, exists_ok=True).schema)
 
     def _rewrite(
         self,
@@ -702,7 +705,7 @@ class BigQueryWarehouse(BaseWarehouse):
         if rows:
             self._load(
                 load,
-                schema,
+                [bigquery.SchemaField(column, bigquery_type(kind)) for column, kind in schema.items()],
                 rows,
                 write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
                 create_disposition=bigquery.CreateDisposition.CREATE_IF_NEEDED,
@@ -733,13 +736,14 @@ class BigQueryWarehouse(BaseWarehouse):
                 self._drop_quietly(load)
 
     def _append(self, table: str, schema: Schema, rows: list[Mapping[str, Any]], *, loaded_at: datetime) -> None:
-        order = self._ensure(table, schema)
+        # The table's own fields, modes included: a load that names a REQUIRED column (the run log
+        # Terraform creates has six) as NULLABLE is a schema change, and BigQuery refuses the job.
+        fields = self._ensure(table, schema)
         if not rows:
             return
-        types = {**schema, LOADED_AT: "TIMESTAMP"}
         self._load(
             table,
-            {column: types[column] for column in order},  # the table's own field order
+            fields,
             [{**row, LOADED_AT: loaded_at} for row in rows],
             write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
             create_disposition=bigquery.CreateDisposition.CREATE_NEVER,

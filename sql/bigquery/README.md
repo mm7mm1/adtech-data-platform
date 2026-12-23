@@ -13,9 +13,9 @@ there has run on BigQuery, so no file claims a cost or speed.
 | `replace_window` / `replace_table` | load job to `ops.load_<table>_<token>`, this write's own (WRITE_TRUNCATE, expires after a day, dropped after the write); one script: ASSERT the load table's row count, then a transaction that DELETEs the window for the refetched accounts (`IN UNNEST(@scope)`; `WHERE TRUE` for a snapshot) and INSERTs from the load table. The rows' window and scope are checked in Python before the load (the file's first ASSERT does it in SQL) | `bronze_replace_window.sql` |
 | `runner.merge_sql` (incremental silver) | the DuckDB MERGE translated by sqlglot, with constant date filters in ON and in `WHEN NOT MATCHED BY SOURCE`, sent between BEGIN and COMMIT TRANSACTION; the staging table is dropped after the commit | `silver_media_daily_merge.sql` |
 | `swap` (full models) | the model's SQL translated into `CREATE OR REPLACE TABLE <layer>._stg_<table> [PARTITION BY ...] AS`, the checks as queries, then a copy job with `WRITE_TRUNCATE` | `publish_gold_pacing.sql` |
-| `append` (run log, build log) | one load job, `WRITE_APPEND` | |
+| `append` (run log, build log) | one load job, `WRITE_APPEND`, with the table's own fields and modes | |
 | `max_date` (freshness) | `INFORMATION_SCHEMA.PARTITIONS` for a day-partitioned column | `monitoring/freshness_and_volume.sql` |
-| every query job | `maximum_bytes_billed` and the labels `step`, `model` | `monitoring/cost_by_step.sql` |
+| every query job | `maximum_bytes_billed`, the labels `step`, `model`, and `job_retry=None`: the client library never resubmits a failed job by itself | `monitoring/cost_by_step.sql` |
 | `migration/reconcile.py` | not ported: the reconciliation runs on DuckDB only. The file is a simplified form across two projects: keys, legacy duplicates, measures with an absolute tolerance (no relative tolerance or daily drift) | `reconcile_pair.sql` |
 | `runner.incremental_since` | the same two queries as DuckDB, translated; the file is the single-query form | `incremental_since.sql` |
 

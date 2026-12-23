@@ -25,6 +25,7 @@ import requests  # noqa: E402
 import sqlglot  # noqa: E402
 from google.api_core import exceptions as api_exceptions  # noqa: E402
 from google.auth import exceptions as auth_exceptions  # noqa: E402
+from google.cloud.bigquery.retry import DEFAULT_JOB_RETRY  # noqa: E402
 from sqlglot import exp  # noqa: E402
 from test_bigquery_sql import constant_filter, mutation_violations  # noqa: E402
 
@@ -130,7 +131,8 @@ class FakeClient:
         self.catalog[name] = table
         return table
 
-    def query(self, sql, job_config=None, location=None):
+    def query(self, sql, job_config=None, location=None, job_retry=DEFAULT_JOB_RETRY):
+        assert job_retry is None, "the client would resubmit a failed job behind the adapter's back"
         self.attempts += 1
         if self.fail is not None:
             raise self.fail
@@ -485,6 +487,35 @@ def test_swap_publishes_with_a_write_truncate_copy_job(bq, client):
     assert client.deleted == ["gold._stg_pacing"]
 
 
+def test_swap_publishes_nothing_while_the_staging_table_would_expire(bq, client):
+    def refuse(table, fields):
+        assert fields == ["expires"] and table.expires is None
+        raise forbidden("accessDenied")
+
+    client.update_table = refuse
+    with pytest.raises(PlatformError, match="clear the expiry"):
+        bq.swap("gold_pacing", "_stg_gold_pacing")
+    assert client.copies == []
+
+
+def test_an_append_declares_the_modes_of_the_live_table(bq, client):
+    client.catalog["ops.build_log"] = bigquery.Table(
+        f"{PROJECT}.ops.build_log",
+        schema=[
+            bigquery.SchemaField("model", "STRING", mode="REQUIRED"),
+            bigquery.SchemaField("as_of", "DATE"),
+            bigquery.SchemaField("_loaded_at", "TIMESTAMP", mode="REQUIRED"),
+        ],
+    )
+    bq.append(BUILD_LOG, {"model": "VARCHAR", "as_of": "DATE"}, [{"model": "m", "as_of": DAY}], loaded_at=LOADED)
+    (load,) = client.loads
+    assert {f.name: f.mode for f in load.config.schema} == {
+        "model": "REQUIRED",
+        "as_of": "NULLABLE",
+        "_loaded_at": "REQUIRED",
+    }
+
+
 def test_a_failed_cleanup_does_not_fail_a_published_swap(bq, client, caplog):
     def refuse(ref, not_found_ok=False):
         raise api_exceptions.ServiceUnavailable("try later")
@@ -504,6 +535,9 @@ def test_create_table_as_carries_the_layout(bq, client):
     sql = client.queries[0].sql
     assert sql.startswith("CREATE OR REPLACE TABLE `sandbox-project`.silver._stg_media_daily\nPARTITION BY date")
     assert "CLUSTER BY advertiser_id, platform" in sql
+    assert "INTERVAL 24 HOUR" in sql, "a staging table expires"
+    bq.create_table_as("gold_kept", "SELECT 1 AS k")
+    assert "OPTIONS" not in client.queries[1].sql
 
 
 def test_the_incremental_merge_runs_as_one_transaction_with_constant_filters(bq, client):
@@ -625,10 +659,11 @@ def test_a_full_build_publishes_with_a_copy_job_and_logs_the_build(client):
     assert summary.ok, summary.failed
 
     create = client.queries[0]
-    assert create.sql.startswith("CREATE OR REPLACE TABLE `sandbox-project`.gold._stg_check")
+    assert create.sql.startswith("CREATE OR REPLACE TABLE `sandbox-project`.gold._stg_check_")
+    staging = create.sql.split()[4].replace(f"`{PROJECT}`.", "")
     assert create.config.labels == {"step": "build", "model": "gold_check"}
     (copy,) = client.copies
-    assert (copy.source, copy.destination) == ("gold._stg_check", "gold.check")
+    assert (copy.source, copy.destination) == (staging, "gold.check")
     assert client.loads[-1].destination == "ops.build_log"
     assert client.loads[-1].rows[0]["status"] == "built"
 
@@ -916,6 +951,41 @@ def test_bigquery_needs_a_project(monkeypatch, capsys):
 @pytest.mark.parametrize("command", ["demo", "scenarios", "migration-demo"])
 def test_replays_stay_on_duckdb(command, capsys):
     assert cli.main([command, "--warehouse", "bigquery", "--project", PROJECT]) == 2
+
+
+def test_a_failed_job_is_submitted_once_by_the_real_client(monkeypatch):
+    """The library's own job retry would resubmit a script that may have committed."""
+    from google.auth.credentials import AnonymousCredentials
+
+    submitted, clock = [], [0.0]
+    # The library waits between its retries; let that time pass at once.
+    monkeypatch.setattr("time.sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+
+    def api(method=None, path=None, data=None, **_):
+        clock[0] += 1
+        failed = {"state": "DONE", "errorResult": {"reason": "jobBackendError", "message": "boom"}}
+        if method == "POST":
+            submitted.append(data)
+            return {**data, "status": {"state": "RUNNING"}, "statistics": {}}
+        return {**submitted[-1], "status": failed, "statistics": {}}
+
+    real = bigquery.Client(project=PROJECT, credentials=AnonymousCredentials())
+    real._connection.api_request = api
+    bq = make(real)  # type: ignore[arg-type]
+    with pytest.raises(PlatformError), bq.transaction():
+        bq.execute("DELETE FROM silver_media_daily WHERE date >= ?", [DAY])
+    assert len(submitted) == 1
+
+
+def test_a_build_on_bigquery_is_for_the_real_date(monkeypatch):
+    client = FakeClient()
+    bigquery_env(monkeypatch, client)
+    monkeypatch.delenv("ADTECH_CLOCK", raising=False)
+    cli.main(["build"])
+    (log,) = [load for load in client.loads if load.destination == "ops.build_log"]
+    assert {r["as_of"] for r in log.rows} == {date.today().isoformat()}
+    assert all(r["_loaded_at"].startswith(date.today().isoformat()) for r in log.rows)
 
 
 def test_the_environment_selects_bigquery(monkeypatch):

@@ -3,7 +3,7 @@ from datetime import date, datetime, timedelta
 import pytest
 
 from adtech.pipeline import simulate
-from adtech.transform.runner import MODELS, Model, build, render, validate_registry, with_upstream
+from adtech.transform.runner import MODELS, Model, build, merge_sql, render, validate_registry, with_upstream
 
 TODAY = date(2026, 10, 20)
 
@@ -60,6 +60,56 @@ def test_weekends_get_a_rate(loaded):
     assert weekend > 0
 
 
+def test_a_currency_that_joins_later_has_no_rate_before_its_first(loaded):
+    first = date(2026, 10, 16)
+    loaded.execute(
+        "INSERT INTO bronze_fx_rates_daily SELECT date, 'GBP', 0.79, _loaded_at FROM bronze_fx_rates_daily "
+        "WHERE currency = 'EUR' AND date >= ?",
+        [first],
+    )
+    summary = build(loaded, TODAY)
+    assert summary.ok, summary.failed
+    assert loaded.scalar("SELECT MIN(date) FROM silver_fx_rates WHERE currency = 'GBP'") == first
+    assert loaded.scalar("SELECT MIN(date) FROM silver_fx_rates WHERE currency = 'EUR'") < first
+
+
+def test_every_build_stages_under_a_name_of_its_own(loaded):
+    staged, create = [], loaded.create_table_as
+
+    def watch(name, *args, **kwargs):
+        staged.append(name)
+        create(name, *args, **kwargs)
+
+    loaded.create_table_as = watch
+    assert build(loaded, TODAY).ok and build(loaded, TODAY).ok
+    assert len(set(staged)) == 2 * len(MODELS)
+
+
+def test_a_staged_row_older_than_the_slice_is_not_merged(loaded):
+    model = next(m for m in MODELS if m.name == "silver_media_daily")
+    before = loaded.query(f"SELECT * FROM {model.name} ORDER BY ALL")
+    loaded.execute(f"CREATE TABLE staged AS SELECT * FROM {model.name}")
+    since = TODAY - timedelta(days=2)
+    loaded.execute(merge_sql(model, model.name, "staged", list(loaded.columns("staged")), since))
+    assert loaded.query(f"SELECT * FROM {model.name} ORDER BY ALL") == before
+
+
+def test_a_target_that_repeats_a_key_is_not_merged_into(loaded):
+    loaded.execute(
+        "INSERT INTO silver_media_daily SELECT * FROM silver_media_daily WHERE date = ?", [TODAY - timedelta(days=1)]
+    )
+    summary = build(loaded, TODAY)
+    assert "repeats" in str(summary.failed["silver_media_daily"])
+    assert "full_refresh" in str(summary.failed["silver_media_daily"])
+    assert build(loaded, TODAY, full_refresh=True).ok and build(loaded, TODAY).ok
+
+
+def test_the_staging_of_a_build_that_died_is_removed(loaded):
+    loaded.execute("CREATE TABLE _stg_gold_pacing_0a1b2c3d AS SELECT 1 AS x")
+    assert build(loaded, TODAY).ok
+    assert not [t for t in loaded.tables() if t.startswith("_stg_")]
+
+
 def test_a_failing_model_leaves_yesterdays_table(loaded):
     before = loaded.query("SELECT * FROM gold_pacing ORDER BY plan_line_id")
 
@@ -69,7 +119,7 @@ def test_a_failing_model_leaves_yesterdays_table(loaded):
     summary = build(loaded, TODAY, sql=broken)
     assert list(summary.failed) == ["gold_pacing"]
     assert loaded.query("SELECT * FROM gold_pacing ORDER BY plan_line_id") == before
-    assert not loaded.table_exists("_stg_gold_pacing")
+    assert not [t for t in loaded.tables() if t.startswith("_stg_")]
 
 
 def test_a_broken_check_leaves_yesterdays_table_and_downstream_still_builds(loaded):

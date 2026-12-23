@@ -23,7 +23,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from adtech.warehouse import Warehouse
+from adtech.warehouse import LOADED_AT, Warehouse
 
 PAIRS_FILE = Path(__file__).with_name("pairs.toml")
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
@@ -53,6 +53,8 @@ class TablePair:
         missing = sorted(needed - set(self.columns))
         if missing:
             raise ValueError(f"pair {self.name}: no column mapping for {missing}")
+        if unused := sorted(set(self.columns) - needed):
+            raise ValueError(f"pair {self.name}: {unused} are mapped but neither a key nor a measure")
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,8 @@ class PairReport:
     # (date, measure, legacy total, new total, drift %) for the days over the limit
     daily_drift: list[tuple[str, str, float, float, float]] = field(default_factory=list)
     examples: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    # Columns of the new table outside the mapping: a PASS says nothing about them.
+    not_compared: list[str] = field(default_factory=list)
 
     @property
     def problems(self) -> list[str]:
@@ -171,6 +175,7 @@ def _compared(pair: TablePair, start: date, end: date) -> str:
 
 def reconcile_pair(wh: Warehouse, pair: TablePair, start: date, end: date, *, max_daily_drift_pct: float) -> PairReport:
     report = PairReport(pair.name, pair.critical, start, end)
+    report.not_compared = [c for c in wh.columns(pair.target) if c not in pair.columns and c != LOADED_AT]
     sides = _sides(pair, start, end)
     d = pair.date_column
 
@@ -244,7 +249,7 @@ class Readiness:
 
 
 def cutover_readiness(reports: Sequence[PairReport], criteria: CutoverCriteria) -> Readiness:
-    """Explicit criteria: every critical pair passes, over enough dates; non-critical pairs only warn."""
+    """Explicit criteria: every critical pair passes, over enough dates; the rest only warns."""
     blockers, warnings = [], []
     for r in reports:
         if r.critical and r.dates_compared < criteria.min_dates:
@@ -253,6 +258,8 @@ def cutover_readiness(reports: Sequence[PairReport], criteria: CutoverCriteria) 
             blockers += [f"{r.name}: {p}" for p in r.problems]
         elif r.status == WARN:
             warnings += [f"{r.name} (non-critical): {p}" for p in r.problems]
+        if r.not_compared:
+            warnings.append(f"{r.name}: not compared: {', '.join(r.not_compared)}")
     return Readiness(not blockers, blockers, warnings)
 
 

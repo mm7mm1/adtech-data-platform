@@ -174,6 +174,41 @@ def test_plan_with_bad_rows_fails_whole_and_names_them():
     assert "row 6: flight ends before it starts" in message
 
 
+def plan_with(budget, impressions="250,000"):
+    return [HEADER, ["PL0001", "Acme", "Meta", "Reach", "01.11.2026", "30.11.2026", budget, impressions]]
+
+
+@pytest.mark.parametrize("text", ["24000", "24000.00", "24,000.00", "24 000.00", "24\u00a0000.00", " 24,000.0 "])
+def test_a_plan_number_in_the_sheets_format_is_read(text):
+    assert parse_plan(plan_with(text))[0]["budget_usd"] == 24000
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "24 000,00",
+        "24\u00a0000,00",
+        "24.000,00",
+        "24000,00",
+        "24,00",
+        "24.000",
+        "2,4000",
+        "1,000 000",
+        "1e5",
+        "NaN",
+        "-5",
+    ],
+)
+def test_a_plan_number_that_could_mean_another_is_a_bad_row(text):
+    with pytest.raises(PlanError, match="row 2: .*is not a number"):
+        parse_plan(plan_with(text))
+
+
+def test_planned_impressions_are_whole():
+    with pytest.raises(PlanError, match="not a whole number"):
+        parse_plan(plan_with("1,000.00", "250000.5"))
+
+
 def test_plan_without_a_column_is_rejected():
     with pytest.raises(PlanError, match="Budget, USD"):
         parse_plan([[h for h in HEADER if h != "Budget, USD"]])

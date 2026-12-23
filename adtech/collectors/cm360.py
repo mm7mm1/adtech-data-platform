@@ -71,6 +71,7 @@ class Cm360Collector(AccountCollector):
     name = "cm360"
     table = "bronze_cm360_conversions_daily"
     schema = SCHEMA
+    amount_column = "conversions"
     # A view-through conversion is credited to the day of the impression, up to
     # a week after it, so the last 7 days are still moving.
     window_days = 7

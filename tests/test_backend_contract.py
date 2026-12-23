@@ -13,9 +13,10 @@ BigQuery is what tests/integration/test_bigquery_live.py checks, when someone ru
 from __future__ import annotations
 
 import functools
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -343,6 +344,89 @@ def test_a_writer_that_keeps_losing_fails_loudly_and_keeps_the_rival_rows(backen
     assert isinstance(error, PlatformError) and "concurrent update" in str(error)
     assert rows(wh, META) == before
     assert [name for name in ours.expiring("ops") if name.startswith("load_")] == []  # its load table is gone
+
+
+def test_two_builds_at_once_leave_the_tables_of_one(backend, monkeypatch):
+    if backend.name == "duckdb":
+        pytest.skip("a DuckDB file has one writing process; a second one cannot open it")
+    from adtech.transform import runner
+
+    wh, w = backend.open(), world()
+    clean_history(wh, w)
+    rival = backend.open()  # an operator's full refresh, started while the scheduled build runs
+    check, results = runner.check, {}
+
+    def rival_builds_first(warehouse, model, staging):
+        if warehouse is wh and model.name == "silver_media_daily":  # staged, not merged yet
+            results["rival"] = build(rival, DAY, full_refresh=True)
+        check(warehouse, model, staging)
+
+    monkeypatch.setattr(runner, "check", rival_builds_first)
+    results["ours"] = build(wh, DAY)
+    assert {name: r.failed for name, r in results.items()} == {"rival": {}, "ours": {}}
+    assert state(wh) == reference(clean_history)
+
+
+def test_staging_expires_and_what_it_publishes_does_not(backend):
+    if backend.name == "duckdb":
+        pytest.skip("DuckDB tables do not expire; the next build drops an abandoned staging table")
+    wh = backend.open()
+    clean_history(wh, world())
+    published = {**backend.client.expiring("silver"), **backend.client.expiring("gold")}
+    assert "media_daily" in published and set(published.values()) == {None}
+    wh.create_table_as("_stg_gold_pacing_dead", "SELECT 1 AS x")  # a build that dies here cleans nothing up
+    left = datetime.now(UTC) + timedelta(days=1) - backend.client.expiring("gold")["_stg_pacing_dead"]
+    assert abs(left) < timedelta(minutes=5)
+
+
+def test_a_staging_table_that_cannot_be_dropped_expires(backend, monkeypatch):
+    if backend.name == "duckdb":
+        pytest.skip("DuckDB tables do not expire; the next build drops an abandoned staging table")
+    from google.api_core import exceptions as api_exceptions
+
+    wh = backend.open()
+
+    def unavailable(ref, not_found_ok=False):
+        raise api_exceptions.ServiceUnavailable("try later")
+
+    wh.create_table_as("_stg_gold_pacing_x", "SELECT 1 AS x")
+    monkeypatch.setattr(wh.client, "delete_table", unavailable)  # type: ignore[attr-defined]
+    wh.swap("gold_pacing", "_stg_gold_pacing_x")
+    expiry = backend.client.expiring("gold")
+    assert expiry["pacing"] is None and expiry["_stg_pacing_x"] is not None
+
+
+def terraform_tables() -> dict[str, list[dict[str, str]]]:
+    """`dataset.table` -> its columns, from the tables Terraform creates before the first run."""
+    text = (Path(__file__).parent.parent / "infra" / "terraform" / "bigquery.tf").read_text()
+    found = {}
+    for block in text.split('resource "google_bigquery_table"')[1:]:
+        dataset, table = re.findall(r'layer\["(\w+)"\]', block)[0], re.findall(r'table_id\s*=\s*"(\w+)"', block)[0]
+        columns = re.findall(r'\{ name = "(\w+)", type = "(\w+)", mode = "(\w+)" \}', block)
+        found[f"{dataset}.{table}"] = [dict(zip(("name", "type", "mode"), c, strict=True)) for c in columns]
+    return found
+
+
+def test_a_day_runs_on_the_tables_terraform_creates(backend):
+    if backend.name == "duckdb":
+        pytest.skip("Terraform creates BigQuery tables")
+    from google.cloud import bigquery
+
+    wh = backend.open()
+    declared = terraform_tables()
+    assert set(declared) == {"bronze.meta_campaign_daily", "ops.run_log"}
+    for name, columns in declared.items():
+        table = bigquery.Table(
+            f"{PROJECT}.{name}", schema=[bigquery.SchemaField(c["name"], c["type"], mode=c["mode"]) for c in columns]
+        )
+        table.time_partitioning = bigquery.TimePartitioning(field="run_date" if name.startswith("ops") else "date")
+        table.require_partition_filter = name.startswith("bronze")
+        backend.client.create_table(table)
+    clean_history(wh, world())
+    assert state(wh) == reference(clean_history)
+    assert wh.scalar(f"SELECT COUNT(*) FROM {RUN_LOG} WHERE run_date = ?", [DAY]) > 0
+    modes = {f.name: f.mode for f in backend.client.get_table(wh.ref(RUN_LOG)).schema}  # type: ignore[attr-defined]
+    assert modes == {c["name"]: c["mode"] for c in declared["ops.run_log"]}
 
 
 SCHEMA_V1 = {"date": "DATE", "account_id": "VARCHAR", "clicks": "BIGINT"}

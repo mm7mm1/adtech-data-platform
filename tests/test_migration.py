@@ -106,6 +106,38 @@ def test_a_pair_must_map_every_key_and_measure():
         TablePair("bad", "legacy.x", "y", ("date", "id"), {"date": "d"}, ())
 
 
+def test_a_mapped_column_that_nothing_compares_is_refused():
+    with pytest.raises(ValueError, match="neither a key nor a measure"):
+        TablePair("bad", "legacy.x", "y", ("date",), {"date": "d", "clicks": "clicks"}, ())
+
+
+def test_columns_that_are_not_compared_are_named(pair_wh):
+    pair_wh.execute("ALTER TABLE new_t ADD COLUMN currency VARCHAR")
+    load(pair_wh, [(D1, 1, 1.0)], [])
+    pair_wh.execute(f"INSERT INTO new_t VALUES (DATE '{D1}', '1', 1.0, 'EUR')")
+    report = reconcile_pair(pair_wh, pair(), D1, D1, max_daily_drift_pct=0.1)
+    readiness = cutover_readiness([report], CutoverCriteria(min_dates=1))
+    assert report.not_compared == ["currency"]
+    assert readiness.ready and readiness.warnings == ["demo: not compared: currency"]
+
+
+@pytest.mark.parametrize(
+    "name, legacy",
+    [("google_ads", "gads_campaign_stats"), ("meta", "fb_insights"), ("tiktok", "tt_report"), ("dv360", "dv360_io")],
+)
+def test_wrong_clicks_block_the_cutover(wh, world, name, legacy):
+    from adtech.migration.legacy import build_legacy
+    from adtech.pipeline import simulate
+
+    day = date(2026, 10, 20)
+    simulate(wh, world, today=day, days=2, with_incident=False)
+    build_legacy(wh)
+    wh.execute(f"UPDATE legacy.{legacy} SET clicks = clicks + 1")
+    media = next(p for p in load_config()[0] if p.name.startswith(name))
+    report = reconcile_pair(wh, media, date(2026, 10, 17), date(2026, 10, 19), max_daily_drift_pct=0.1)
+    assert report.status == "FAIL" and report.mismatched["clicks"] == report.legacy_rows
+
+
 def test_the_shipped_pair_config_loads():
     pairs, criteria = load_config()
     assert len(pairs) == 6 and criteria.min_dates == 7

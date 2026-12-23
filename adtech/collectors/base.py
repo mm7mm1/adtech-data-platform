@@ -113,6 +113,9 @@ class Collector(ABC):
     table: ClassVar[str]
     schema: ClassVar[Schema]
     window_days: ClassVar[int] = 3
+    # How many days beyond its window a scheduled run reaches back on its own after missed runs.
+    # A longer gap is a backfill, which an operator starts on purpose.
+    max_catch_up_days: ClassVar[int] = 14
     retry_policy: ClassVar[RetryPolicy] = RetryPolicy()
     poll_interval: float = 10.0
     max_polls: int = 60
@@ -155,33 +158,16 @@ class Collector(ABC):
     def observe_drift(self, fields: Iterable[str]) -> None:
         self._drift |= set(fields)
 
-
-class AccountCollector(Collector):
-    """Pulls every active account of one platform over a rolling window."""
-
-    key_column: ClassVar[str] = "account_id"
-    # What identifies one row of a response; two rows with the same key are one record sent twice.
-    natural_key: ClassVar[tuple[str, ...]] = ("date", "campaign_id")
-    # How many days beyond its window a scheduled run reaches back on its own after missed runs.
-    # A longer gap is a backfill, which an operator starts on purpose.
-    max_catch_up_days: ClassVar[int] = 14
-
-    @abstractmethod
-    def fetch_account(self, account: Account, start: date, end: date) -> list[dict[str, Any]]:
-        """Rows of one account for [start, end], already in the bronze schema."""
-
-    def catch_up_start(self, ctx: RunContext, start: date, accounts: list[Account]) -> date:
+    def reach_back(self, start: date, last_runs: Iterable[date]) -> date:
         """The window start that also covers what missed runs left unrestated.
 
-        A date gets its last rewrite from the run `window_days` after it. When an account was not
-        written on some days (the scheduler did not fire, or the account failed all day), the dates
-        whose last rewrite fell on those days keep an early, partial number. Reaching back to the
-        account's last written run day minus the window, plus one, rewrites exactly those.
+        A date gets its last rewrite from the run `window_days` after it. When no run wrote the
+        window on some days (the scheduler did not fire, the source was down), the dates whose last
+        rewrite fell on those days keep an early number, or have none. Reaching back to the last
+        written run day minus the window, plus one, rewrites exactly those.
         """
-        last = last_written(self.wh, self.name, (a.account_id for a in accounts), before=ctx.today)
-        if not last:
-            return start  # a new warehouse or new accounts: nothing was left behind
-        wanted = min(day - timedelta(days=self.window_days - 1) for day in last.values())
+        # No runs yet (a new warehouse, new accounts): nothing was left behind.
+        wanted = min((day - timedelta(days=self.window_days - 1) for day in last_runs), default=start)
         if wanted >= start:
             return start
         floor = start - timedelta(days=self.max_catch_up_days)
@@ -206,6 +192,20 @@ class AccountCollector(Collector):
             extra={"event": "catch_up"},
         )
         return wanted
+
+
+class AccountCollector(Collector):
+    """Pulls every active account of one platform over a rolling window."""
+
+    key_column: ClassVar[str] = "account_id"
+    # What identifies one row of a response; two rows with the same key are one record sent twice.
+    natural_key: ClassVar[tuple[str, ...]] = ("date", "campaign_id")
+    # The column that says what a row is worth, named before --accept-empty deletes it.
+    amount_column: ClassVar[str] = "spend"
+
+    @abstractmethod
+    def fetch_account(self, account: Account, start: date, end: date) -> list[dict[str, Any]]:
+        """Rows of one account for [start, end], already in the bronze schema."""
 
     def run(
         self, ctx: RunContext, *, window: tuple[date, date] | None = None, only: Iterable[str] | None = None
@@ -232,7 +232,8 @@ class AccountCollector(Collector):
                 log.info("%s [retry]: nothing stale in %s..%s", self.name, start, end)
                 return summary
         if window is None:
-            start = summary.start = self.catch_up_start(ctx, start, accounts)
+            last = last_written(self.wh, self.name, (a.account_id for a in accounts), before=ctx.today)
+            start = summary.start = self.reach_back(start, last.values())
 
         held_dates = self.wh.key_dates(self.table, self.key_column, start=start, end=end)
         pool: dict[str, list[dict[str, Any]]] = {}
@@ -353,17 +354,29 @@ class AccountCollector(Collector):
         dropped_dates = held_dates.get(account_id, set()) - {r["date"] for r in rows}
         if not dropped_dates:
             return False
-        if account_id in ctx.accept_empty:
-            log.warning(
-                "%s: account %s: clearing %d dates an operator confirmed as empty",
+        at_stake = self.rows_at_stake(account_id, dropped_dates)
+        if account_id not in ctx.accept_empty:
+            raise EmptyResponseError(
                 self.name,
-                account_id,
-                len(dropped_dates),
-                extra={"event": "accepted_empty", "account_id": account_id},
+                f"account {account_id} returned nothing where the warehouse holds {at_stake}",
             )
-            return True
-        days = sorted(dropped_dates)
-        raise EmptyResponseError(
+        log.warning(
+            "%s: account %s: deleting %s: the platform no longer returns them and an operator accepted that",
             self.name,
-            f"account {account_id} returned no rows for {len(days)} dates the warehouse holds ({days[0]}..{days[-1]})",
+            account_id,
+            at_stake,
+            extra={"event": "accepted_empty", "account_id": account_id},
         )
+        return True
+
+    def rows_at_stake(self, account_id: str, dates: set[date]) -> str:
+        """What accepting an empty answer deletes, so that nobody accepts it unseen."""
+        first, last = min(dates), max(dates)
+        held = self.wh.query(
+            f"SELECT date, COUNT(*) AS n, SUM({self.amount_column}) AS amount FROM {self.table} "
+            f"WHERE {self.key_column} = ? AND date BETWEEN ? AND ? GROUP BY 1",
+            [account_id, first, last],
+        )
+        lost = [r for r in held if r["date"] in dates]
+        rows, amount = sum(r["n"] for r in lost), sum(r["amount"] or 0 for r in lost)
+        return f"{rows} rows on {len(dates)} dates ({first}..{last}), {self.amount_column} {amount:.2f}"

@@ -6,12 +6,17 @@ retries took, which fields drifted, which models failed their checks. It is
 append-only and written after the data write, in its own transaction, so a
 failure to log never undoes a load. In BigQuery it is a day-partitioned table
 in the `ops` dataset.
+
+`_loaded_at` orders both logs: "the latest outcome of an account today" and "the
+runs since the last build" are read from it. A run's rows are stamped when they
+are written, and always later than anything already logged; a build's with the
+time it started.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from adtech.context import NORMAL, RETRY, RunContext
@@ -108,7 +113,14 @@ def run_rows(
 def record_run(
     wh: BaseWarehouse, ctx: RunContext, collector: str, summary: RunSummary | None, error: BaseException | None
 ) -> None:
-    wh.append(RUN_LOG, RUN_LOG_SCHEMA, run_rows(ctx, collector, summary, error), loaded_at=ctx.loaded_at)
+    stamp = ctx.logged_at
+    # Two runs in one scheduled slot, a clock turned back, or a shell in another time zone than the
+    # jobs: with an equal or older stamp this run would lose to an outcome it corrects, and a build
+    # that finished before it would seem to have read it.
+    logged = [last for log in (RUN_LOG, BUILD_LOG) if (last := wh.last_loaded(log)) is not None]
+    if logged and stamp <= max(logged):
+        stamp = max(logged) + timedelta(seconds=1)
+    wh.append(RUN_LOG, RUN_LOG_SCHEMA, run_rows(ctx, collector, summary, error), loaded_at=stamp)
 
 
 def record_build(wh: BaseWarehouse, rows: Iterable[dict[str, Any]], *, loaded_at: datetime) -> None:
@@ -131,6 +143,17 @@ def unresolved_accounts(wh: BaseWarehouse, collector: str, today: date) -> set[s
         [collector, today, NORMAL, RETRY],
     )
     return {r["account_id"] for r in rows if r["status"] not in ("written", "accepted_empty")}
+
+
+def last_run(wh: BaseWarehouse, collector: str, *, before: date) -> date | None:
+    """The last scheduled run day before `before` that wrote its whole window, for a source without accounts."""
+    if not wh.table_exists(RUN_LOG):
+        return None
+    return wh.scalar(
+        f"SELECT MAX(run_date) AS last FROM {RUN_LOG} "
+        "WHERE collector = ? AND mode IN (?, ?) AND account_id IS NULL AND status = 'succeeded' AND run_date < ?",
+        [collector, NORMAL, RETRY, before],
+    )
 
 
 def last_written(wh: BaseWarehouse, collector: str, accounts: Iterable[str], *, before: date) -> dict[str, date]:

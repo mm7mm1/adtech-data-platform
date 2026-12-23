@@ -300,6 +300,76 @@ class _FxAnswer:
         return body
 
 
+def fx_collector(wh, world, day=DAY):
+    from adtech.collectors.fx import FxCollector
+
+    return FxCollector(wh, Platforms.fake(world, day).fx, sleep=no_sleep)
+
+
+def fx_dates(wh):
+    return {r["date"] for r in wh.query("SELECT DISTINCT date FROM bronze_fx_rates_daily")}
+
+
+def test_fx_reaches_back_over_an_outage(wh, world):
+    run_collector(fx_collector(wh, world), RunContext(DAY))
+    later = DAY + timedelta(days=15)  # the provider was down for two weeks
+    summary, error = run_collector(fx_collector(wh, world, later), RunContext(later))
+    assert error is None and summary.start == DAY - timedelta(days=6)
+    weekdays = {DAY + timedelta(days=n) for n in range(15) if (DAY + timedelta(days=n)).weekday() < 5}
+    assert weekdays <= fx_dates(wh)
+
+
+def test_an_fx_backfill_fills_a_range_and_the_fixing_before_it(wh, world):
+    run_collector(fx_collector(wh, world), RunContext(DAY))
+    first = min(fx_dates(wh))
+    result = backfill(wh, fx_collector(wh, world), date(2026, 9, 12), first - timedelta(days=1), today=DAY)
+    assert not result.failed
+    # 12 September is a Saturday: its spend converts at Friday's fixing.
+    assert min(fx_dates(wh)) == date(2026, 9, 11)
+    before = wh.query("SELECT * EXCLUDE (_loaded_at) FROM bronze_fx_rates_daily ORDER BY ALL")
+    weekend = backfill(wh, fx_collector(wh, world), date(2026, 9, 19), date(2026, 9, 20), today=DAY)
+    assert not weekend.failed
+    assert wh.query("SELECT * EXCLUDE (_loaded_at) FROM bronze_fx_rates_daily ORDER BY ALL") == before
+    with pytest.raises(ValueError, match="no accounts"):
+        backfill(wh, fx_collector(wh, world), date(2026, 9, 12), date(2026, 9, 14), today=DAY, accounts=["1"])
+
+
+def test_a_media_backfill_older_than_the_rates_names_the_fx_backfill(tmp_path, capsys):
+    from adtech.cli import main
+    from adtech.warehouse import Warehouse
+
+    db = ["--db", str(tmp_path / "b.duckdb"), "--today", "2026-10-20"]
+    assert main(["collect", *db]) == 0 and main(["build", *db]) == 0
+    capsys.readouterr()
+    media = ["backfill", "--collector", "meta", "--start", "2026-09-12", "--end", "2026-09-20", *db]
+    assert main(media) == 2
+    command = capsys.readouterr().err.split("first run: adtech ")[1].split()
+    assert command[:3] == ["backfill", "--collector", "fx_rates"]
+    assert main([*command, *db]) == 0 and main(media) == 0 and main(["build", *db]) == 0
+    assert main(["backfill", "--collector", "fx_rates", "--accounts", "1", *media[3:]]) == 2
+    wh = Warehouse(str(tmp_path / "b.duckdb"))
+    try:
+        assert wh.scalar("SELECT MIN(date) FROM silver_media_daily WHERE platform = 'meta'") == date(2026, 9, 12)
+    finally:
+        wh.close()
+
+
+def test_accepting_an_empty_answer_shows_what_it_deletes(wh, world, registry, caplog):
+    collector(MetaCollector, wh, world).run(RunContext(DAY))
+    account = world.advertisers[0].accounts["meta"]
+    lost = wh.query(
+        "SELECT COUNT(*) AS n, SUM(spend) AS spend FROM bronze_meta_campaign_daily WHERE account_id = ? AND date >= ?",
+        [account, date(2026, 10, 13)],
+    )[0]
+    at_stake = f"{lost['n']} rows on 2 dates (2026-10-13..2026-10-14), spend {lost['spend']:.2f}"
+    nxt, faults = date(2026, 10, 16), FaultInjector(mutations={("meta", account): emptied()})
+    held = collector(MetaCollector, wh, world, faults, day=nxt).run(RunContext(nxt))
+    assert at_stake in str(held.outcomes[account].error)
+    collector(MetaCollector, wh, world, faults, day=nxt).run(RunContext(nxt, accept_empty=frozenset({account})))
+    line = next(r.getMessage() for r in caplog.records if getattr(r, "event", None) == "accepted_empty")
+    assert "deleting " + at_stake in line
+
+
 @pytest.mark.parametrize("answer", [{"shift": True}, {"drop": "EUR"}])
 def test_an_fx_answer_that_loses_a_stored_rate_is_refused(wh, world, answer):
     from adtech.collectors.fx import FxCollector
@@ -318,3 +388,15 @@ def test_an_fx_answer_that_loses_a_stored_rate_is_refused(wh, world, answer):
         # A window with no fixing at all is never written, confirmed or not.
         with pytest.raises(RuntimeError, match="no fixing"):
             FxCollector(wh, _FxAnswer(real, **answer), sleep=no_sleep).run(confirmed)
+
+
+def test_an_fx_backfill_never_empties_a_range(wh, world):
+    from adtech.collectors.fx import FxCollector
+
+    run_collector(fx_collector(wh, world), RunContext(DAY))
+    before = wh.query("SELECT * EXCLUDE (_loaded_at) FROM bronze_fx_rates_daily ORDER BY ALL")
+    silent = FxCollector(wh, _FxAnswer(Platforms.fake(world, DAY).fx, shift=True), sleep=no_sleep)
+    confirmed = RunContext(DAY, "backfill", accept_empty=frozenset({"fx_rates"}))
+    with pytest.raises(RuntimeError, match="no fixing"):
+        silent.run(confirmed, window=(DAY - timedelta(days=1), DAY - timedelta(days=1)))
+    assert wh.query("SELECT * EXCLUDE (_loaded_at) FROM bronze_fx_rates_daily ORDER BY ALL") == before

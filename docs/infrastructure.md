@@ -46,8 +46,9 @@ Choices worth knowing:
 - **Two alerts.** A log-based alert on the pipeline's ERROR events, and one on Cloud Run's count of
   failed executions, which fires when a job crashes, is killed for memory or times out without
   writing a pipeline log line.
-- **The real date.** The jobs set `ADTECH_CLOCK=system` and `TZ`; without it the CLI runs on the
-  synthetic calendar so local demos stay reproducible.
+- **The real date.** The jobs set `ADTECH_CLOCK=system` and `TZ`. On BigQuery the CLI uses the real
+  date and time even without the variable, so a command typed in a shell matches the jobs; on
+  DuckDB without it the CLI runs on the synthetic calendar, so local demos stay reproducible.
 
 ## CI
 
@@ -78,8 +79,8 @@ python -m adtech.devtools.affected adtech/collectors/base.py     # every unit
 python -m adtech.devtools.affected adtech/transform/sql/gold_pacing.sql   # build-models
 ```
 
-A unit's closure is what its entry module and the shared run path (`cli`, `pipeline`) import at
-module level, minus the other units' entry modules. A change to `pyproject.toml` or the
+A unit's closure is what its entry module and the shared run path (`cli`, `pipeline`, and
+`bigquery`, which the CLI imports only when it is selected) import at module level, minus the other units' entry modules. A change to `pyproject.toml` or the
 `Dockerfile` reaches every unit, because they share one image.
 
 ## Deployment safety, as it would apply

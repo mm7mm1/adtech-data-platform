@@ -15,6 +15,8 @@ adtech init-warehouse --warehouse bigquery --project dev-project --dataset-prefi
 collect, backfill, build, health, status, freshness, report and seed-registry run on DuckDB (--db)
 or on BigQuery (--warehouse bigquery --project ..., or ADTECH_WAREHOUSE=bigquery and ADTECH_BQ_PROJECT).
 On Cloud Run they refuse DuckDB: the job's file system goes away with the job, and the data with it.
+On BigQuery, and anywhere with ADTECH_CLOCK=system, a run is for today's date and stamps its rows with
+the time it runs, both in the time zone of TZ; otherwise it is on the synthetic calendar.
 """
 
 from __future__ import annotations
@@ -25,11 +27,12 @@ import logging
 import os
 import sys
 from collections import Counter
-from datetime import date
+from collections.abc import Callable
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from adtech.collectors import AccountCollector, build_collectors
+from adtech.collectors import AccountCollector, FxCollector, build_collectors
 from adtech.context import NORMAL, RETRY, RunContext
 from adtech.errors import PlatformError
 from adtech.logging_setup import setup_logging
@@ -40,8 +43,8 @@ from adtech.pipeline import backfill, collect, ensure_registry, no_sleep, simula
 from adtech.registry import ACCOUNTS_TABLE, write_accounts
 from adtech.sources.fake_apis import Platforms
 from adtech.sources.synthetic import World
-from adtech.transform.runner import build
-from adtech.warehouse import BaseWarehouse, Warehouse
+from adtech.transform.runner import FULL_HISTORY, MEDIA_SOURCES, build
+from adtech.warehouse import STAGING_PREFIX, BaseWarehouse, Warehouse
 
 # The synthetic world runs September to December 2026; this day is mid-flight for most lines.
 DEMO_TODAY = date(2026, 12, 1)
@@ -60,11 +63,11 @@ ALL_LAYERS = ("config", "bronze", "silver", "gold", "ops")
 DATASETS = {
     "collect": ("config", "bronze", "ops"),
     "backfill": ("config", "bronze", "ops"),
-    "health": ("config", "bronze", "ops"),
+    "health": ALL_LAYERS,
     "build": ALL_LAYERS,
     "report": ALL_LAYERS,
     "status": ("ops",),
-    "freshness": ("bronze",),
+    "freshness": ("bronze", "silver", "gold"),
     "seed-registry": ("config", "ops"),
 }
 # Set by Cloud Run in every job execution and every service instance.
@@ -75,12 +78,25 @@ def on_cloud_run() -> str | None:
     return next((name for name in CLOUD_RUN_VARIABLES if os.environ.get(name)), None)
 
 
-def default_today(command: str) -> date:
-    # Deployed jobs set ADTECH_CLOCK=system so the schedule processes the real date (in the TZ the
-    # job sets); local runs stay on the synthetic calendar so every demo is reproducible.
+def wall_clock() -> datetime:
+    """Local time without a zone, which is what every stamp in the warehouse is; the jobs set TZ."""
+    return datetime.now()
+
+
+def run_clock(args) -> Callable[[], datetime] | None:
+    """The clock of a real run, or None on the synthetic calendar, where every replay is reproducible.
+
+    A BigQuery warehouse is always on real time: a command typed in an operator's shell, without the
+    environment of the jobs, must not check or rebuild it as of the demo's date.
+    """
+    real = args.warehouse == BIGQUERY or os.environ.get("ADTECH_CLOCK") == "system"
+    return wall_clock if real else None
+
+
+def default_today(command: str, clock: Callable[[], datetime] | None) -> date:
     if command == "migration-demo":
         return MIGRATION_TODAY
-    return date.today() if os.environ.get("ADTECH_CLOCK") == "system" else DEMO_TODAY
+    return clock().date() if clock else DEMO_TODAY
 
 
 def open_warehouse(args) -> BaseWarehouse:
@@ -120,7 +136,7 @@ def print_report(wh: BaseWarehouse, today: date, out=None) -> None:
     layers: Counter = Counter()
     row_counts: Counter = Counter()
     for table in wh.tables():
-        if table.startswith("_stg_"):
+        if table.startswith(STAGING_PREFIX):
             continue
         layer = table.split("_", 1)[0]
         layers[layer] += 1
@@ -183,8 +199,7 @@ def print_report(wh: BaseWarehouse, today: date, out=None) -> None:
 
     lagging = lagging_tables(wh, today)
     print(
-        "\nFreshness: "
-        + ("every bronze table within its lag" if not lagging else "; ".join(lag.line() for lag in lagging)),
+        "\nFreshness: " + ("every table within its lag" if not lagging else "; ".join(lag.line() for lag in lagging)),
         file=out,
     )
 
@@ -216,7 +231,7 @@ def cmd_demo(args) -> int:
 def cmd_collect(args) -> int:
     wh = open_warehouse(args)
     world = World(seed=args.seed, n_advertisers=args.advertisers)
-    ctx = RunContext(args.today, args.mode, accept_empty=frozenset(args.accept_empty or ()))
+    ctx = RunContext(args.today, args.mode, accept_empty=frozenset(args.accept_empty or ()), clock=args.clock)
     if args.warehouse == DUCKDB:
         # On BigQuery the registry belongs to the people who edit it (and the collectors may only
         # read the config dataset); `seed-registry` writes the synthetic one once.
@@ -227,25 +242,48 @@ def cmd_collect(args) -> int:
     return 0 if not collect(collectors, ctx).failed else 1
 
 
+def days_without_rates(wh: BaseWarehouse, start: date, today: date) -> tuple[date, date] | None:
+    """The days from `start` on that lie before the first stored FX rate, or None if there are none."""
+    first = None
+    if wh.table_exists(FxCollector.table):
+        first = wh.scalar(f"SELECT MIN(date) AS first FROM {FxCollector.table} WHERE date >= ?", [FULL_HISTORY])
+    end = (first or today) - timedelta(days=1)
+    return (start, end) if start <= end else None
+
+
 def cmd_backfill(args) -> int:
     wh = open_warehouse(args)
     world = World(seed=args.seed, n_advertisers=args.advertisers)
     if args.warehouse == DUCKDB:
-        ensure_registry(wh, world, RunContext(args.today))
+        ensure_registry(wh, world, RunContext(args.today, clock=args.clock))
     collectors = {
         c.name: c
         for c in build_collectors(wh, Platforms.fake(world, args.today), sleep=no_sleep)
-        if isinstance(c, AccountCollector)
+        if isinstance(c, (AccountCollector, FxCollector))
     }
     if args.collector not in collectors:
         print(f"--collector must be one of {sorted(collectors)}", file=sys.stderr)
         return 2
+    collector = collectors[args.collector]
+    if isinstance(collector, FxCollector):
+        if args.accounts:
+            print(f"--accounts does not apply to {collector.name}: it has none", file=sys.stderr)
+            return 2
+    elif collector.table in MEDIA_SOURCES and (missing := days_without_rates(wh, args.start, args.today)):
+        # Bronze would take the rows, and then every build of silver_media_daily would fail its USD check.
+        print(
+            f"there are no FX rates for {missing[0]}..{missing[1]}, so spend of those days cannot convert to USD; "
+            f"first run: adtech backfill --collector {FxCollector.name} --start {missing[0]} --end {missing[1]}",
+            file=sys.stderr,
+        )
+        return 2
     result = backfill(
         wh,
-        collectors[args.collector],
+        collector,
         args.start,
         args.end,
         today=args.today,
+        clock=args.clock,
         chunk_days=args.chunk_days,
         accounts=args.accounts,
         accept_empty=args.accept_empty or (),
@@ -255,11 +293,18 @@ def cmd_backfill(args) -> int:
 
 
 def cmd_build(args) -> int:
-    return 0 if build(open_warehouse(args), args.today, only=args.tables, full_refresh=args.full_refresh).ok else 1
+    summary = build(
+        open_warehouse(args),
+        args.today,
+        only=args.tables,
+        full_refresh=args.full_refresh,
+        built_at=args.clock() if args.clock else None,
+    )
+    return 0 if summary.ok else 1
 
 
 def cmd_health(args) -> int:
-    alerts = health_check(open_warehouse(args), args.today)
+    alerts = health_check(open_warehouse(args), args.today, now=args.clock() if args.clock else None)
     sink = LogSink()
     for alert in alerts:
         sink.emit(alert)
@@ -407,7 +452,7 @@ def cmd_seed_registry(args) -> int:
         return 0
     world = World(seed=args.seed, n_advertisers=args.advertisers)
     rows = world.registry_rows()
-    write_accounts(wh, rows, loaded_at=RunContext(args.today).loaded_at)
+    write_accounts(wh, rows, loaded_at=RunContext(args.today, clock=args.clock).loaded_at)
     print(f"{ACCOUNTS_TABLE}: {len(rows)} synthetic accounts written")
     return 0
 
@@ -429,7 +474,8 @@ def parser() -> argparse.ArgumentParser:
         "--today",
         type=date.fromisoformat,
         default=None,
-        help=f"the day the runs run on (default: {DEMO_TODAY}; the real date with ADTECH_CLOCK=system)",
+        help=f"the day the runs run on (default: the real date on BigQuery or with ADTECH_CLOCK=system, "
+        f"else {DEMO_TODAY})",
     )
     common.add_argument("--seed", type=int, default=7)
     common.add_argument("--advertisers", type=int, default=5)
@@ -477,7 +523,11 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("--mode", choices=[NORMAL, RETRY], default=NORMAL)
     c.add_argument("--only", nargs="+", metavar="COLLECTOR")
     c.add_argument(
-        "--accept-empty", nargs="+", metavar="ACCOUNT", help="accounts, or fx_rates, whose empty answer is real"
+        "--accept-empty",
+        nargs="+",
+        metavar="ACCOUNT",
+        help="delete the rows these accounts (or fx_rates) no longer return, once the platform has confirmed "
+        "that they were wrong; not for an account that merely stopped",
     )
     c.set_defaults(func=cmd_collect)
     bf = sub.add_parser("backfill", parents=[common], help="rewrite a date range of one collector, in chunks")
@@ -486,7 +536,7 @@ def parser() -> argparse.ArgumentParser:
     bf.add_argument("--end", required=True, type=date.fromisoformat)
     bf.add_argument("--chunk-days", type=int, default=7)
     bf.add_argument("--accounts", nargs="+", metavar="ACCOUNT", help="only these accounts")
-    bf.add_argument("--accept-empty", nargs="+", metavar="ACCOUNT")
+    bf.add_argument("--accept-empty", nargs="+", metavar="ACCOUNT", help="as for collect")
     bf.set_defaults(func=cmd_backfill)
     b = sub.add_parser("build", parents=[common], help="build silver and gold")
     b.add_argument("--tables", nargs="+", metavar="MODEL", help="these models and what they read from")
@@ -498,9 +548,7 @@ def parser() -> argparse.ArgumentParser:
     st = sub.add_parser("status", parents=[common], help="the run log of a day")
     st.add_argument("--all", action="store_true", help="every account, not only the ones that need a look")
     st.set_defaults(func=cmd_status)
-    sub.add_parser("freshness", parents=[common], help="list bronze tables behind their lag").set_defaults(
-        func=cmd_freshness
-    )
+    sub.add_parser("freshness", parents=[common], help="list tables behind their lag").set_defaults(func=cmd_freshness)
     sub.add_parser("report", parents=[common], help="print pacing and data-quality summary").set_defaults(
         func=cmd_report
     )
@@ -517,8 +565,13 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    args.clock = run_clock(args)
     if args.today is None:
-        args.today = default_today(args.command)
+        args.today = default_today(args.command, args.clock)
+    elif args.clock and args.today > args.clock().date():
+        # Rows stamped now would look a day old to every check made as of that day.
+        print(f"--today {args.today} has not come yet", file=sys.stderr)
+        return 2
     setup_logging(json_lines=args.json_logs)
     if args.warehouse == DUCKDB:
         if variable := on_cloud_run():

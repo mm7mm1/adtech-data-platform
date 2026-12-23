@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
 
 from adtech.collectors.base import Collector, RunSummary
@@ -45,6 +45,9 @@ PLATFORMS = {
     "dv 360": "dv360",
 }
 PLAN_LINE_ID = re.compile(r"PL\d{4}")
+# Plain digits, or groups of three behind one kind of separator; then a dot and at most two decimals
+# (three would be a group of thousands in half of Europe).
+NUMBER = re.compile(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,3}(?:[ \u00a0][0-9]{3})+)(?:\.[0-9]{1,2})?")
 
 
 class PlanError(ValueError):
@@ -52,13 +55,18 @@ class PlanError(ValueError):
 
 
 def _number(text: str) -> Decimal:
-    cleaned = text.replace(",", "").replace(" ", "").replace(" ", "")
-    if not cleaned:
-        raise ValueError("empty number")
-    try:
-        return Decimal(cleaned)
-    except InvalidOperation:
-        raise ValueError(f"not a number: {text!r}") from None
+    # The cells arrive as the sheet displays them. Stripped of separators, 24 000,00 from a
+    # decimal-comma locale would load as 2,400,000, and 24.000 as 24: only the agreed format is read.
+    if not NUMBER.fullmatch(text):
+        raise ValueError(f"{text!r} is not a number like 24000.00 or 24,000.00 (check the sheet's locale)")
+    return Decimal(re.sub(r"[, \u00a0]", "", text))
+
+
+def _whole_number(text: str) -> int:
+    number = _number(text)
+    if number != int(number):
+        raise ValueError(f"{text!r} is not a whole number")
+    return int(number)
 
 
 def _date(text: str) -> date:
@@ -97,7 +105,7 @@ def parse_plan(values: list[list[str]]) -> list[dict[str, Any]]:
                 "flight_start": flight_start,
                 "flight_end": flight_end,
                 "budget_usd": _number(cells[index["budget_usd"]]),
-                "planned_impressions": int(_number(cells[index["planned_impressions"]])),
+                "planned_impressions": _whole_number(cells[index["planned_impressions"]]),
             }
             if flight_end < flight_start:
                 raise ValueError("flight ends before it starts")

@@ -27,16 +27,18 @@ every skipped account with its status code.
 **Cost.** The skipped account's numbers stay a day old until the retry run. Dashboards show a
 slightly stale number instead of a hole.
 
-## 3. A stateless retry run
+## 3. A retry run that works out its own scope
 
 **Context.** Whatever the morning skipped should be filled in before people read the
 dashboards, without a second full run and without a queue to maintain.
 
-**Decision.** The retry run computes its own scope from the table: the accounts with rows in the
-window whose `_loaded_at` is not today. It refetches only those and writes only those.
+**Decision.** The retry run computes its scope from two places: the table (accounts with rows in the
+window whose `_loaded_at` is not today) and the run log (accounts whose latest scheduled outcome
+today was not a write, which covers an account with no rows in the window at all). It refetches only
+those and writes only those.
 
-**Cost.** An account with no rows in the window at all is not retried. The next morning's run
-pulls its whole window anyway.
+**Cost.** The run log is best-effort: when its row is lost, an account without rows in the window
+waits for the next morning's run, which pulls its whole window anyway.
 
 ## 4. Fail loudly when there is nothing trustworthy to write
 
@@ -55,12 +57,15 @@ production system that did not happen.
 **Context.** A model that fails halfway, or one that builds without error but wrong, replaces a
 good table with a broken one.
 
-**Decision.** Each model is built into `_stg_<table>`. It must be non-empty unless empty is a
-valid result, and it must pass its checks. Only then does it replace the table, in one
-statement.
+**Decision.** Each model is built into a staging table of that build alone (`_stg_<table>_<token>`).
+It must be non-empty unless empty is a valid result, and it must pass its checks. Only then does it
+replace the table, in one statement. Two builds that overlap (the schedule and one started by hand)
+therefore never check, merge or drop each other's staging table. The one that finishes last
+publishes last, and the next incremental build reads again what it may have missed (decision 13).
 
 **Cost.** Checks are SQL conditions written per model. A check that is too weak lets a bad build
-through.
+through. A build that dies leaves its staging table behind: on BigQuery it expires after a day, on
+DuckDB the next build drops it.
 
 ## 6. Build on stale sources; alert on lag separately
 
@@ -129,11 +134,13 @@ intended trade: a stopped source alerts, a source loading zeros does not.
 paused account or a broken integration (a revoked permission that returns 200 and nothing). The
 window rewrite would delete the window's rows in both cases.
 
-**Decision.** The account is `held` with class `suspicious_empty` and keeps its rows. An operator
-who has confirmed the account really stopped reruns with `--accept-empty <account>`, which clears
-the window and records `accepted_empty`. Rows before the window are never touched.
+**Decision.** The account is `held` with class `suspicious_empty` and keeps its rows; the message says
+how many rows and how much spend are at stake. An account that merely stopped did deliver on those
+days, so it is set inactive in the registry and its rows stay. Only when the platform confirms that
+the earlier numbers were wrong does an operator rerun with `--accept-empty <account>`, which deletes
+them from the window and records `accepted_empty`. Rows before the window are never touched.
 
-**Cost.** A genuinely paused account raises an alert until someone confirms it.
+**Cost.** An account the platform stops answering for raises an alert until someone acts on it.
 
 ## 12. Money is DECIMAL from the parser to gold
 
@@ -154,8 +161,12 @@ looks that far back.
 
 **Decision.** An incremental model rebuilds from the earlier of its lookback and the earliest window
 any source collector wrote since its last successful build, read from `ops_run_log` and
-`ops_build_log`. It merges in one transaction with a windowed `NOT MATCHED BY SOURCE` delete. A
-change to its `config_*` inputs, fingerprinted in the build log, forces a full rebuild.
+`ops_build_log`. "Since" compares two clock readings: a build is stamped when it starts and a run
+when its log row is written, so a run that finishes while a build is reading is found by the next
+one; runs logged up to 30 minutes before the last build, the longest a job may run, are read again
+as well. The slice is merged
+in one transaction with a windowed `NOT MATCHED BY SOURCE` delete. A change to its `config_*` inputs,
+fingerprinted in the build log, forces a full rebuild.
 
 **Cost.** The run log becomes part of the build's correctness, not only its observability: a
 lost run-log row means a narrower rebuild. A full refresh is the recovery, and a test checks that
@@ -206,14 +217,16 @@ that removed it says where it went.
 
 **Context.** A date gets its final restatement from the last run whose window covers it. When runs
 are missed, or one account fails for a whole day, the dates whose last rewrite fell in the gap keep
-an early number, and the next run's window has already moved past them. The first version of this
-branch left that to a manual backfill after every missed run.
+an early number, and the next run's window has already moved past them. Leaving that to a manual
+backfill after every missed run means it is forgotten.
 
 **Decision.** A scheduled run reads, per account, the last run day that wrote it from
 `ops_run_log` and starts its window `window_days - 1` days before it, if that is earlier than the
-usual start. The reach-back is capped at 14 days beyond the window; past that the run logs
-`catch_up_exceeded` with the backfill command, which the log-based alert picks up. Backfills do not
-count as written runs, and an explicit `window` (a backfill) never reaches back.
+usual start. FX has no accounts, so it takes the last day the whole run succeeded: a rate missing for
+a week would otherwise leave that week's spend converted at an older fixing. The reach-back is
+capped at 14 days beyond the window; past that the run logs `catch_up_exceeded` with the backfill
+command, which the log-based alert picks up. Backfills do not count as written runs, and an explicit
+`window` (a backfill) never reaches back.
 
 **Cost.** The first run after a gap reads more days from each platform. The run log becomes an
 input of the window, so a lost run-log row makes the next run reach back further than needed: more

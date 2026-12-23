@@ -4,6 +4,10 @@
 -- of both tables; without it, NOT MATCHED BY SOURCE would scan and could delete all history.
 -- The source must carry every platform the target holds: NOT MATCHED BY SOURCE deletes, from
 -- @since on, every target row the source lacks.
+-- The adapter stages the source first (a table of its own per build, `silver._stg_media_daily_<token>`,
+-- expiring after a day), runs the checks below as queries before the transaction, and merges
+-- `SELECT * FROM <staging> WHERE date >= @since`: a source row older than @since cannot match in ON
+-- and would be inserted a second time.
 
 BEGIN TRANSACTION;
 
@@ -36,7 +40,7 @@ USING (
         REGEXP_EXTRACT(p.campaign_name, r'PL[0-9]{4}') AS plan_line_id,
         p.impressions, p.clicks, p.currency,
         p.cost AS cost_local,
-        CAST(p.cost / fx.units_per_usd AS NUMERIC) AS cost_usd,
+        CAST(ROUND(p.cost / fx.units_per_usd, 6) AS NUMERIC) AS cost_usd,
         p.platform_conversions
     FROM platform_rows AS p
     LEFT JOIN config.platform_accounts AS a
@@ -58,5 +62,12 @@ ASSERT (SELECT COUNTIF(cost_usd IS NULL) FROM silver.media_daily WHERE date >= @
     AS 'spend converts to USD';
 ASSERT (SELECT COUNTIF(advertiser_id IS NULL) FROM silver.media_daily WHERE date >= @since) = 0
     AS 'every account is in the registry';
+-- A MERGE updates every copy of a key the target already repeats, so it would not repair them.
+ASSERT (
+    SELECT COUNT(*) FROM (
+        SELECT 1 FROM silver.media_daily WHERE date >= @since
+        GROUP BY date, platform, account_id, campaign_id HAVING COUNT(*) > 1
+    )
+) = 0 AS 'unique (date, platform, account_id, campaign_id)';
 
 COMMIT TRANSACTION;

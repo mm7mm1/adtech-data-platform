@@ -7,7 +7,7 @@
 | Collectors (5 ad platforms, sheet, FX) | Run loop, retries, contracts, dedupe, empty-answer hold, per-account isolation, pagination guards | APIs: `sources/fake_apis.py` serves a deterministic world in the real response shapes, with scripted faults | | Real API clients, OAuth, quota handling against live APIs |
 | Bronze write contract | Windowed rewrite in one transaction, scoped by account; backfill in chunks; additive schema evolution; on DuckDB and on BigQuery (`adtech/bigquery.py`: load job into a load table of its own, then one transaction, retried where a rerun cannot write twice) | BigQuery: a recording fake client checks the jobs and SQL; a DuckDB-backed emulator of the client runs them, and the contract tests hold both engines to the same results | BigQuery form in `sql/bigquery/bronze_replace_window.sql` | A run against BigQuery (`tests/integration/test_bigquery_live.py` exists, skipped, not run) |
 | Silver and gold | Incremental MERGE, full rebuild, unique keys, checks, atomic swap, on either warehouse | BigQuery SQL is translated from the DuckDB models by sqlglot, checked against the fake client and executed by the emulator | `sql/bigquery/silver_media_daily_merge.sql`, `publish_gold_pacing.sql` | A run against BigQuery |
-| Observability | Run log, build log, JSON logs in Cloud Logging's shape, watchdog with six alert kinds | Alerts go to a log sink or memory | Log-based metric and alert policy in Terraform; monitoring SQL | Alert delivery (chat bot, paging) |
+| Observability | Run log, build log, JSON logs in Cloud Logging's shape, watchdog with seven alert kinds | Alerts go to a log sink or memory | Log-based metric and alert policy in Terraform; monitoring SQL | Alert delivery (chat bot, paging) |
 | Migration | Reconciliation engine, cut-over criteria, JSON report | The legacy warehouse is built from the new one with seeded defects | Case study in `migration.md` | The original legacy schemas |
 | Infrastructure | The jobs select BigQuery through `ADTECH_WAREHOUSE`; the CLI refuses DuckDB on Cloud Run and checks the datasets before writing | | Terraform for datasets, tables, bucket, IAM, seven Cloud Run collector jobs and the build job, Scheduler, secrets, monitoring; validations that refuse unsupported configurations | Never applied; no image is published |
 | CI/CD | Lint, types, tests, scenarios, migration demo, Terraform validate, secret scan, deploy plan | | | Deployment (nothing deploys from this repository) |
@@ -50,7 +50,7 @@ flowchart LR
 |---|---|---|
 | `config_*` | Account registry: platform, account id, advertiser, report id, active flag | By analysts, `INSERT`/`UPDATE` |
 | `bronze_*` | What each source returned, in an explicit schema: ids as text, dates as `DATE`, money as `DECIMAL`, `_loaded_at` on every row | Collectors: a rolling window is rewritten in one transaction, everything older is kept |
-| `silver_*` | All platforms in one shape: spend in USD, advertiser from the registry, plan line from the campaign name | SQL models: an incremental `MERGE` over a lookback, or a full rebuild into `_stg_<table>` and a swap |
+| `silver_*` | All platforms in one shape: spend in USD, advertiser from the registry, plan line from the campaign name | SQL models: an incremental `MERGE` over a lookback, or a full rebuild into a staging table and a swap |
 | `gold_*` | What dashboards read: delivery per plan line and day, pacing, unmapped spend | Full rebuild, staged and swapped |
 | `ops_*` | `ops_run_log`: one row per collector run and one per account it tried, with the account's status; `ops_build_log`: one row per model build | Appended by the pipeline |
 
@@ -73,7 +73,7 @@ model comes after everything it reads and that every incremental model has a uni
 
 | Model | Unique key | Build | Checks besides the unique key |
 |---|---|---|---|
-| `silver_fx_rates` | date, currency | full | a rate on every calendar day, weekends carried forward |
+| `silver_fx_rates` | date, currency | full | a rate on every calendar day from the currency's first one, weekends carried forward |
 | `silver_media_plan` | plan line | full | |
 | `silver_media_daily` | date, platform, account, campaign | incremental, 7-day lookback | spend converts to USD; every account is in the registry; no negative delivery |
 | `silver_conversions_daily` | date, account, campaign | incremental, 7-day lookback | every advertiser is in the registry |
@@ -87,10 +87,13 @@ An incremental model rebuilds only from `since`: the earlier of `as_of - lookbac
 earliest `window_start` that any run of its source collectors wrote since the model's last
 successful build (read from `ops_run_log` and `ops_build_log`). A backfill of last month therefore
 pulls silver back to last month without anyone passing a date. The result is staged, checked and
-merged in one transaction; `WHEN NOT MATCHED BY SOURCE` deletes only rows on or after `since`. With
-no build log or no target table the model is built in full, and also when its `config_*` inputs
-(the account registry) changed since the last build: a registry edit rewrites rows of any age,
-which no collector window describes. The build log keeps a fingerprint of those inputs for that.
+merged in one transaction; `WHEN NOT MATCHED BY SOURCE` deletes only rows on or after `since`. A run
+is stamped when it ends and a build when it starts, so a run that ends during a build counts for the
+next one.
+
+With no build log or no target table the model is built in full, and also when its `config_*` inputs
+(the account registry) changed since the last build: a registry edit rewrites rows of any age, which
+no collector window describes. The build log keeps a fingerprint of those inputs for that.
 `adtech build --full-refresh` forces a full build. A test checks that an incremental build equals
 a full rebuild.
 
@@ -147,12 +150,12 @@ with a failure class, so the run log and the alerts classify a warehouse failure
 |---|---|---|
 | Window rewrite | `DELETE` + `INSERT` in one transaction | A load job into `ops.load_<table>_<token>` (this write's own, expiring after a day), then an `ASSERT` on its row count and `DELETE` + `INSERT ... SELECT` in one multi-statement transaction; the `DELETE` filters `date` with parameters so it prunes partitions |
 | Concurrent writers | One writing process per file | Two mutating transactions on one table: one aborts and is rolled back. One Cloud Run task per collector avoids it; when it happens anyway the adapter reruns the aborted script, and fails the run loudly if the retries run out |
-| Retries | none inside the warehouse | Idempotent jobs on any transient error; appends, `transaction()` and DML only when BigQuery refused them (rate limit, concurrent-update abort); a timed-out job is cancelled first |
+| Retries | none inside the warehouse | Idempotent jobs on any transient error; appends, `transaction()` and DML only when BigQuery refused them (rate limit, concurrent-update abort); a timed-out job is cancelled first. The client library's own job retry is off (`job_retry=None`), so this is the only policy |
 | Schema evolution | A writer's new column: `ALTER TABLE ... ADD COLUMN`; a dropped or retyped one: refused | A writer's new column: a `NULLABLE` field appended through the tables API; a dropped or retyped one: refused. Both point at docs/operations.md, "Changing a bronze schema" |
 | Datasets | the file | Created by Terraform (or `adtech init-warehouse` in a dev project); each command checks the ones it uses exist in `ADTECH_BQ_LOCATION` before writing |
 | Incremental MERGE | `MERGE ... WHEN NOT MATCHED BY SOURCE AND t.date >= since THEN DELETE` | Same syntax; without the constant date filter the `BY SOURCE` branch scans the whole target |
-| Publication | `CREATE OR REPLACE` inside a transaction | DDL is not allowed in a transaction on permanent tables; the staging table is built by `CREATE OR REPLACE TABLE ... AS`, then published with a `WRITE_TRUNCATE` copy job, which is atomic |
-| Log tables | `INSERT` in a transaction | One `WRITE_APPEND` load job |
+| Publication | `CREATE OR REPLACE` inside a transaction | DDL is not allowed in a transaction on permanent tables; the build's own staging table is built by `CREATE OR REPLACE TABLE ... AS` with a one-day expiry, the expiry is cleared after the checks, then it is published with a `WRITE_TRUNCATE` copy job, which is atomic |
+| Log tables | `INSERT` in a transaction | One `WRITE_APPEND` load job, with the table's own fields and modes |
 | Money | `DECIMAL(18,6)` | `NUMERIC` (precision 38, scale 9) |
 | Checks | Queries that must return zero rows | The same queries on the staging table, before anything is published (`sql/bigquery/` shows the `ASSERT` form) |
 | Cost guard | none | Bronze tables require a partition filter, so every bronze read in the models filters `date`; `maximum_bytes_billed` on every query job (`--max-bytes-billed`, 10 GiB by default); labels `step` and `model` for `monitoring/cost_by_step.sql` |
@@ -180,6 +183,6 @@ account, and its mutations duplicate, rename, add, empty or restate records in a
 
 ## Production scale, for context
 
-The original system had about 43k lines of Python, 9k lines of SQL and 80+ test modules, built
-over five months (680+ commits, 155 merged pull requests). These figures describe that codebase,
-not this one.
+The original system had 40k+ lines of Python and SQL and 80+ test modules, built over several
+months (600+ commits, 100+ merged pull requests). These rounded figures describe that codebase, not
+this one.

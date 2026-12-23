@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS ops.run_log (
     failure_class STRING,
     error STRING,
     attempts INT64,
-    rows INT64,
+    `rows` INT64,  -- a reserved word
     duplicates_dropped INT64,
     drift STRING,
     window_start DATE,

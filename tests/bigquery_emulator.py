@@ -2,7 +2,7 @@
 
 It is not BigQuery. It reads the GoogleSQL the adapter writes back into DuckDB with sqlglot, runs
 load and copy jobs on DuckDB tables, and keeps BigQuery's table metadata beside the data (the
-schema in BigQuery types, partitioning, clustering, `require_partition_filter`, expiry). That is
+schema in BigQuery types and modes, partitioning, clustering, `require_partition_filter`, expiry). That is
 enough to run the whole pipeline on `BigQueryWarehouse` without credentials or network, and to
 hold both engines to the same contract (tests/test_backend_contract.py).
 
@@ -15,9 +15,11 @@ what it bills, or how it behaves under real concurrency, quotas and outages. Emu
 - `require_partition_filter`: a read or DML of such a table whose own WHERE (or MERGE ON) does
   not name the partition column fails, as BigQuery refuses it (an approximation: BigQuery also
   checks the filter can prune);
-- load jobs (NDJSON with an explicit schema, WRITE_TRUNCATE / WRITE_APPEND, CREATE_NEVER), copy
-  jobs with WRITE_TRUNCATE, table and dataset metadata calls, `update_table` adding NULLABLE
-  fields and refusing anything else;
+- load jobs (NDJSON with an explicit schema, WRITE_TRUNCATE / WRITE_APPEND, CREATE_NEVER); an
+  append whose schema names a REQUIRED column as NULLABLE is refused, and so is a NULL in one;
+- copy jobs with WRITE_TRUNCATE, which carry the source's expiry to the destination;
+- table and dataset metadata calls, `update_table` adding NULLABLE fields and refusing other
+  changes; `OPTIONS (expiration_timestamp = ...)` of a CREATE TABLE AS;
 - `INFORMATION_SCHEMA.PARTITIONS` for the one query the adapter sends (the latest non-empty day);
 - NUMERIC as DECIMAL(38, 9); TIMESTAMPs stored in UTC and returned zone-aware, as the client does.
 
@@ -32,7 +34,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,7 @@ import duckdb
 import sqlglot
 from google.api_core import exceptions as api_exceptions
 from google.cloud import bigquery
+from google.cloud.bigquery.retry import DEFAULT_JOB_RETRY
 from sqlglot import exp
 
 _TO_DUCKDB = {
@@ -120,6 +123,7 @@ class _Meta:
     require_filter: bool = False
     clustering: list[str] = field(default_factory=list)
     expires: datetime | None = None
+    required: list[str] = field(default_factory=list)
 
 
 class _Midway(Exception):
@@ -151,7 +155,12 @@ class EmulatedClient:
         raw = json.loads(row[0])
         expires = datetime.fromisoformat(raw["expires"]) if raw.get("expires") else None
         return _Meta(
-            [tuple(f) for f in raw["schema"]], raw["partition"], raw["require_filter"], raw["clustering"], expires
+            [tuple(f) for f in raw["schema"]],
+            raw["partition"],
+            raw["require_filter"],
+            raw["clustering"],
+            expires,
+            raw["required"],
         )
 
     def _save_meta(self, dataset: str, name: str, meta: _Meta) -> None:
@@ -161,6 +170,7 @@ class EmulatedClient:
             "require_filter": meta.require_filter,
             "clustering": meta.clustering,
             "expires": meta.expires.isoformat() if meta.expires else None,
+            "required": meta.required,
         }
         self.con.execute("DELETE FROM _emulator.tables WHERE dataset = ? AND name = ?", [dataset, name])
         self.con.execute("INSERT INTO _emulator.tables VALUES (?, ?, ?)", [dataset, name, json.dumps(raw)])
@@ -175,7 +185,9 @@ class EmulatedClient:
 
     def _create(self, dataset: str, name: str, meta: _Meta) -> None:
         self._need_dataset(dataset)
-        columns = ", ".join(f'"{c}" {_TO_DUCKDB[_canonical(t)]}' for c, t in meta.schema)
+        columns = ", ".join(
+            f'"{c}" {_TO_DUCKDB[_canonical(t)]}{" NOT NULL" if c in meta.required else ""}' for c, t in meta.schema
+        )
         self.con.execute(f'CREATE TABLE "{dataset}"."{name}" ({columns})')
         self._save_meta(dataset, name, meta)
 
@@ -208,7 +220,11 @@ class EmulatedClient:
         meta = self._meta(ref.dataset_id, ref.table_id)
         if meta is None:
             raise api_exceptions.NotFound(f"Not found: Table {self.project}:{ref.dataset_id}.{ref.table_id}")
-        table = bigquery.Table(ref, schema=[bigquery.SchemaField(c, t, mode="NULLABLE") for c, t in meta.schema])
+        fields = [
+            bigquery.SchemaField(c, t, mode="REQUIRED" if c in meta.required else "NULLABLE") for c, t in meta.schema
+        ]
+        table = bigquery.Table(ref, schema=fields)
+        table.expires = meta.expires
         if meta.partition:
             table.time_partitioning = bigquery.TimePartitioning(field=meta.partition)
             table.require_partition_filter = meta.require_filter
@@ -229,6 +245,7 @@ class EmulatedClient:
             partitioning.field if partitioning else None,
             bool(table.require_partition_filter),
             list(table.clustering_fields or []),
+            required=_required(table.schema),
         )
         self._create(table.dataset_id, table.table_id, meta)
         return self.get_table(table.reference)
@@ -239,9 +256,7 @@ class EmulatedClient:
             raise api_exceptions.NotFound(f"Not found: Table {table.dataset_id}.{table.table_id}")
         if "schema" in fields:
             wanted = [(f.name, _canonical(f.field_type)) for f in table.schema]
-            if wanted[: len(meta.schema)] != meta.schema or any(
-                f.mode == "REQUIRED" for f in table.schema[len(meta.schema) :]
-            ):
+            if wanted[: len(meta.schema)] != meta.schema or _required(table.schema) != meta.required:
                 raise api_exceptions.BadRequest("Provided Schema does not match Table: fields can only be added")
             for column, kind in wanted[len(meta.schema) :]:
                 self.con.execute(
@@ -311,6 +326,7 @@ class EmulatedClient:
     def _load(self, ref: bigquery.TableReference, rows: list[dict[str, Any]], config: Any) -> list[dict[str, Any]]:
         dataset, name = ref.dataset_id, ref.table_id
         schema = [(f.name, _canonical(f.field_type)) for f in config.schema]
+        required = _required(config.schema)
         meta = self._meta(dataset, name)
         self.con.begin()
         try:
@@ -320,21 +336,34 @@ class EmulatedClient:
                 elif config.create_disposition == "CREATE_NEVER":
                     raise api_exceptions.NotFound(f"Not found: Table {dataset}.{name}")
                 kept = meta or _Meta(schema)
-                self._create(dataset, name, _Meta(schema, kept.partition, kept.require_filter, kept.clustering))
+                self._create(
+                    dataset,
+                    name,
+                    _Meta(schema, kept.partition, kept.require_filter, kept.clustering, required=required),
+                )
             elif meta is None:
                 if config.create_disposition == "CREATE_NEVER":
                     raise api_exceptions.NotFound(f"Not found: Table {dataset}.{name}")
-                self._create(dataset, name, _Meta(schema))
+                self._create(dataset, name, _Meta(schema, required=required))
             else:
                 known = dict(meta.schema)
                 if any(known.get(column) != kind for column, kind in schema):
                     raise api_exceptions.BadRequest(f"Provided Schema does not match Table {dataset}.{name}")
+                for column, _ in schema:
+                    if column in meta.required and column not in required:
+                        raise api_exceptions.BadRequest(
+                            f"Provided Schema does not match Table {self.project}:{dataset}.{name}. "
+                            f"Field {column} has changed mode from REQUIRED to NULLABLE"
+                        )
             columns = ", ".join(f'"{c}"' for c, _ in schema)
             marks = ", ".join("?" for _ in schema)
             values = [[_from_json(row.get(c), kind) for c, kind in schema] for row in rows]
             if values:
                 self.con.executemany(f'INSERT INTO "{dataset}"."{name}" ({columns}) VALUES ({marks})', values)
             self.con.commit()
+        except duckdb.ConstraintException as exc:
+            self.con.rollback()
+            raise api_exceptions.BadRequest(f"Missing required field: {exc}") from exc
         except Exception:
             self.con.rollback()
             raise
@@ -370,7 +399,11 @@ class EmulatedClient:
 
     # -- query jobs -------------------------------------------------------------
 
-    def query(self, sql: str, job_config: Any = None, location: str | None = None) -> EmulatedJob:
+    def query(
+        self, sql: str, job_config: Any = None, location: str | None = None, job_retry: Any = DEFAULT_JOB_RETRY
+    ) -> EmulatedJob:
+        if job_retry is not None:
+            raise AssertionError("the client would resubmit a failed job behind the adapter's back")
         if job_config is None or not job_config.maximum_bytes_billed:
             raise AssertionError("every query job carries maximum_bytes_billed")
         params = {p.name: _param_value(p) for p in job_config.query_parameters}
@@ -421,12 +454,15 @@ class EmulatedClient:
         if "INFORMATION_SCHEMA.PARTITIONS" in sql:
             return self._partitions(sql, params)
         ctas = re.fullmatch(
-            r"CREATE OR REPLACE TABLE\s+(\S+)\s*(?:PARTITION BY\s+(\w+)\s*)?(?:CLUSTER BY\s+([\w, ]+?)\s*)?\nAS\s+(.+)",
+            r"CREATE OR REPLACE TABLE\s+(\S+)\s*(?:PARTITION BY\s+(\w+)\s*)?(?:CLUSTER BY\s+([\w, ]+?)\s*)?"
+            r"(?:\nOPTIONS \(expiration_timestamp = "
+            r"TIMESTAMP_ADD\(CURRENT_TIMESTAMP\(\), INTERVAL (\d+) HOUR\)\))?\nAS\s+(.+)",
             sql,
             flags=re.S,
         )
         if ctas:
-            return self._ctas(ctas[1], ctas[2], ctas[3], ctas[4], params)
+            expires = datetime.now(UTC) + timedelta(hours=int(ctas[4])) if ctas[4] else None
+            return self._ctas(ctas[1], ctas[2], ctas[3], expires, ctas[5], params)
         tree = sqlglot.parse_one(sql, read="bigquery")
         if isinstance(tree, exp.Drop):
             table = tree.find(exp.Table)
@@ -454,7 +490,13 @@ class EmulatedClient:
         return [dict(zip(names, (_to_client(v) for v in row), strict=True)) for row in cursor.fetchall()]
 
     def _ctas(
-        self, name: str, partition: str | None, cluster: str | None, select: str, params: dict[str, Any]
+        self,
+        name: str,
+        partition: str | None,
+        cluster: str | None,
+        expires: datetime | None,
+        select: str,
+        params: dict[str, Any],
     ) -> list[dict[str, Any]]:
         tree = sqlglot.parse_one(f"SELECT * FROM {name}", read="bigquery")
         table = tree.find(exp.Table)
@@ -472,7 +514,7 @@ class EmulatedClient:
         except duckdb.Error as exc:
             raise api_exceptions.BadRequest(f"emulated: {exc}", errors=[{"reason": "invalidQuery"}]) from exc
         clustering = [c.strip() for c in cluster.split(",")] if cluster else []
-        self._save_meta(dataset, local, _Meta(self._schema_of(dataset, local), partition, False, clustering))
+        self._save_meta(dataset, local, _Meta(self._schema_of(dataset, local), partition, False, clustering, expires))
         return []
 
     def _partitions(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -506,6 +548,10 @@ class EmulatedClient:
                     f"'{meta.partition}' that can be used for partition elimination",
                     errors=[{"reason": "invalidQuery"}],
                 )
+
+
+def _required(fields: Any) -> list[str]:
+    return [f.name for f in fields if f.mode == "REQUIRED"]
 
 
 def _numeric(node: exp.Expression) -> exp.Expression:

@@ -7,6 +7,10 @@ against BigQuery. The production equivalents assume the Terraform reference name
 job `collect-<source>`, region `us-central1`) and are written down, not tested against a live
 project.
 
+On BigQuery a command runs for the real date and stamps its rows with the time it runs, in the time
+zone of the shell. The jobs run in `var.time_zone`, so set the same zone before typing one:
+`export TZ=Europe/Warsaw`. Locally, without `ADTECH_CLOCK=system`, commands run for the demo's date.
+
 ## What a run leaves behind
 
 | Signal | Where | Content |
@@ -15,7 +19,7 @@ project.
 | Structured log | stdout as JSON with `--json-logs` | `severity`, `message`, `logging.googleapis.com/labels` {`run_id`, `collector`}, and `account_id`, `failure_class`, `event`, `attempt`, `model` when set. Cloud Logging turns the labels into entry labels and the rest into `jsonPayload` |
 | Run log | `ops_run_log` | One row per collector run (`succeeded`, `partial`, `noop`, `failed`) and one per account it tried (`written`, `skipped`, `held`, `accepted_empty`, or `not_written` when the run failed as a whole), with class, attempts, rows, dropped duplicates, drift, window |
 | Build log | `ops_build_log` | One row per model build: `built` or `failed`, rows, the failure reason |
-| Alerts | `AlertSink` (`monitoring/health.py`) | `freshness`, `stale_accounts`, `missed_run`, `build_failed` (ERROR), `silent_accounts`, `volume` (WARNING). `LogSink` writes each as an ERROR or WARNING line with `event=alert`; in GCP the log-based alert policy in `infra/terraform/monitoring.tf` turns ERROR lines from the jobs into notifications, and a second policy fires on any failed Cloud Run execution, which covers crashes that log nothing |
+| Alerts | `AlertSink` (`monitoring/health.py`) | `freshness`, `stale_accounts`, `missed_run`, `missed_build`, `build_failed` (ERROR), `silent_accounts`, `volume` (WARNING). `LogSink` writes each as an ERROR or WARNING line with `event=alert`; in GCP the log-based alert policy in `infra/terraform/monitoring.tf` turns ERROR lines from the jobs into notifications, and a second policy fires on any failed Cloud Run execution, which covers crashes that log nothing |
 | Retries | Log lines with `event=retry` | `meta 9266... failed (2, transient), retrying in 3.4 s (attempt 2 of 3)`; the run log keeps the attempt count |
 | Cost | `sql/bigquery/monitoring/cost_by_step.sql` | Bytes billed and list-price cost per pipeline step from `INFORMATION_SCHEMA.JOBS`, by job label |
 
@@ -98,26 +102,32 @@ after three attempts. Reproduced by scenario 4.
 1. Locate the hole: `SELECT date, COUNT(*) FROM bronze_meta_campaign_daily WHERE date BETWEEN ... GROUP BY date ORDER BY date`.
 2. Check the run log for those dates: a `failed` run, a `held` account, or no run at all (`missed_run`).
 3. Backfill the range for the affected collector and accounts (see [backfill recovery](#backfill-recovery)).
+   On a new warehouse the FX rates come first: spend from before the first rate cannot convert.
 4. If the platform itself no longer serves the data (retention limits), record the gap; do not fill
    it with estimates.
 
 ## Unexpected empty responses
 
-**Signal.** Account `held` with class `suspicious_empty`; the ERROR line says the response was
-empty for dates the table holds. Reproduced by scenario 6.
+**Signal.** Account `held` with class `suspicious_empty`; the message names the rows, the dates and
+the spend the table holds and the platform no longer returns. Reproduced by scenario 6.
 
-1. Confirm with the business owner whether the account really stopped delivering.
-2. If it did not: the integration is broken (a permission that still returns 200, a report id
-   pointing at the wrong advertiser). Fix it as an auth or config problem. The rows stayed.
-3. If it did: rerun with the account accepted,
-   `adtech collect --only meta --mode retry --accept-empty <account>`. The run log records
-   `accepted_empty`. Rows before the window are kept. Then set the account inactive in the registry
-   so tomorrow's run does not raise the same alert.
+An account that stops delivering still returns its past days, so a hold is not proof that it
+stopped: the platform has withdrawn delivery it had reported.
+
+1. Check the integration first: a permission that still returns 200, a report id pointing at the
+   wrong advertiser. Fix it as an auth or config problem. The rows stayed.
+2. If the account is closed or no longer ours, set it inactive in the registry. The alert stops and
+   the rows stay: that spend was real.
+3. Only if the platform confirms that the numbers it had reported were wrong, delete them:
+   `adtech collect --only meta --mode retry --accept-empty <account>`. This removes the rows named in
+   the message from bronze, and the next build removes them from silver and gold; the run repeats
+   what it deletes in an `accepted_empty` WARNING. Rows before the window are kept.
 4. If every account of a collector comes back empty, the run fails and writes nothing: treat it as
    an outage of that integration.
 5. FX rates follow the same rule: an answer that no longer has a currency the table holds for that
    day, or answers a stored day with an older fixing, fails `fx_rates` with `suspicious_empty` and
-   leaves the rates in place. Once the provider confirms it, rerun with `--accept-empty fx_rates`.
+   leaves the rates in place. Once the provider confirms it, rerun with `--accept-empty fx_rates`,
+   which deletes the rates it names.
 
 ## Schema change or contract violation
 
@@ -147,6 +157,14 @@ retry run; skipped: <account>: <code>`.
 2. Act only if the retry run fails them too: route by the class in the run log to the runbook above.
 3. A `config` class (HTTP 400, a bad report id) is fixed in the account registry; no deploy.
 
+## Media plan with bad rows
+
+**Signal.** `media_plan` fails with `PlanError`, one line per bad sheet row; the previous plan stays.
+
+`'24 000,00' is not a number like 24000.00 or 24,000.00` means the sheet shows numbers in a
+decimal-comma locale. Change the sheet's locale (File, Settings) or the column's number format, not
+single cells, and rerun `adtech collect --only media_plan`.
+
 ## Invalid warehouse transformation
 
 **Signal.** `build_failed` alert; `ops_build_log` row with status `failed` and the check that broke
@@ -154,17 +172,19 @@ retry run; skipped: <account>: <code>`.
 
 1. The previous table is still published and downstream models built on it; dashboards show
    yesterday's model, not a broken one.
-2. Run the check's query against the staging table, or rebuild locally:
-   `adtech build --tables silver_media_daily`, and read the reason.
-3. Fix the source (a missing FX rate: rerun `fx_rates`), or the SQL (deploy).
+2. Read the reason in the build log, or rebuild: `adtech build --tables silver_media_daily`. The
+   staging table is dropped after a failed build, so run the check's query on the model's SQL.
+3. Fix the source (a missing FX rate: [backfill](#backfill-recovery) `fx_rates` over those days), or
+   the SQL (deploy). `the published table repeats N keys` needs `adtech build --full-refresh`: a
+   `MERGE` does not remove a repeated row.
 4. Rebuild: `adtech build`. After a SQL change that alters columns: `adtech build --full-refresh`.
 
 **Verify.** The build log row for the model is `built`; `adtech health` has no `build_failed`.
 
 ## Data freshness incident
 
-**Signal.** `freshness` ERROR for a bronze table, often with `missed_run` when the scheduler did
-not start a job. Reproduced by scenario 10.
+**Signal.** `freshness` ERROR, often with `missed_run` or `missed_build` when the scheduler did not
+start a job. Reproduced by scenario 10.
 
 1. `missed_run` present: the job did not start. Check `gcloud scheduler jobs list --location us-central1`
    (paused? failing auth to Cloud Run?) and `gcloud run jobs executions list --job collect-meta --region us-central1 --limit 5`.
@@ -174,6 +194,9 @@ not start a job. Reproduced by scenario 10.
 4. The next run reaches back over the gap by itself (a `catch_up` WARNING names the start date;
    see [failure-scenarios.md](failure-scenarios.md#what-scenario-10-shows-about-rolling-windows)).
    Only a gap longer than 14 days needs a backfill: the `catch_up_exceeded` ERROR prints the command.
+5. `missed_build`, or `freshness` for a silver or gold table while bronze is fresh: the build did not
+   run. Check the `build-models` entries the same way and start it by hand (`adtech build`); it
+   covers everything loaded since the last one.
 
 ## Changing a bronze schema
 
@@ -233,6 +256,11 @@ than the 14-day catch-up (`catch_up_exceeded`), or data was lost before the wind
 adtech backfill --db adtech.duckdb --collector meta --start 2026-11-01 --end 2026-11-10 --accounts 926655215752976
 adtech build --db adtech.duckdb
 ```
+
+Every collector but the media plan (a snapshot) can be backfilled. `--collector fx_rates` takes no
+`--accounts`, and also stores the fixing before the first day, for a range that starts on a weekend.
+A media backfill that starts before the first stored rate is refused, with the FX backfill to run
+first: its spend could not convert to USD, and every later build of silver would fail.
 
 1. The range must end before today; it is rewritten in 7-day chunks, each its own transaction, so
    a failure midway leaves whole chunks either old or new, never mixed, and the command can simply

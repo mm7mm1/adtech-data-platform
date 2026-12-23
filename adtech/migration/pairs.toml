@@ -1,9 +1,10 @@
 # Table pairs reconciled before a cut-over: the legacy table, the new table, and how legacy
 # columns map onto the new ones. Each `columns` entry is `new column = legacy SQL expression`;
-# keys and measures must be among them. Tolerances: a measure differs when
+# keys and measures must be among them, and every column must be one or the other: a mapped column
+# that nothing compares would look covered. Tolerances: a measure differs when
 # |legacy - new| > max(abs_tolerance, rel_tolerance * |legacy|).
 #
-# The production migration reconciled ~90 bronze pairs; these six stand in for them.
+# The production migration reconciled 80+ bronze pairs; these six stand in for them.
 
 [cutover]
 # Every critical pair must PASS over at least this many dates.
@@ -27,6 +28,8 @@ cost = "cost_micros / 1000000.0"
 [[pair.measures]]
 column = "impressions"
 [[pair.measures]]
+column = "clicks"
+[[pair.measures]]
 column = "cost"
 abs_tolerance = 0.01
 
@@ -41,9 +44,12 @@ date = "CAST(date_start AS DATE)"
 account_id = "replace(account_id, 'act_', '')"
 campaign_id = "campaign_id"
 impressions = "impressions"
+clicks = "clicks"
 spend = "spend"
 [[pair.measures]]
 column = "impressions"
+[[pair.measures]]
+column = "clicks"
 [[pair.measures]]
 column = "spend"
 abs_tolerance = 0.01
@@ -59,9 +65,12 @@ date = "CAST(stat_time_day AS DATE)"
 account_id = "advertiser_id"
 campaign_id = "campaign_id"
 impressions = "impressions"
+clicks = "clicks"
 spend = "spend"
 [[pair.measures]]
 column = "impressions"
+[[pair.measures]]
+column = "clicks"
 [[pair.measures]]
 column = "spend"
 abs_tolerance = 0.01
@@ -77,9 +86,12 @@ date = "report_date"
 account_id = "advertiser_id"
 insertion_order_id = "io_id"
 impressions = "impressions"
+clicks = "clicks"
 revenue = "revenue_adv_currency"
 [[pair.measures]]
 column = "impressions"
+[[pair.measures]]
+column = "clicks"
 [[pair.measures]]
 column = "revenue"
 abs_tolerance = 0.01

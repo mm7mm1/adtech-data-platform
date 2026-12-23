@@ -35,7 +35,9 @@ UNITS = {
     "collect-media-plan": ("adtech.collectors.media_plan",),
     "build-models": ("adtech.transform.runner", "adtech.monitoring.health"),
 }
-SHARED_ENTRY = ("adtech.cli", "adtech.pipeline")
+# The CLI imports the BigQuery adapter inside a function (its client library is an optional
+# dependency), but every scheduled job runs on it.
+SHARED_ENTRY = ("adtech.cli", "adtech.pipeline", "adtech.bigquery")
 # Files outside Python that ship with a unit.
 DATA_FILES = {"adtech/transform/sql/": "adtech.transform.runner"}
 # A change here rebuilds the image every unit runs from.
@@ -49,7 +51,8 @@ def module_name(path: Path) -> str:
 
 def _module_level(nodes: list[ast.stmt]) -> Iterator[ast.stmt]:
     # Imports inside functions are local demo commands (scenarios, migration demo); a scheduled
-    # unit never calls them, so they are not part of its closure.
+    # unit never calls them, so they are not part of its closure. One that it does call has to be
+    # listed in SHARED_ENTRY.
     for node in nodes:
         yield node
         if isinstance(node, ast.If | ast.Try):

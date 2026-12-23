@@ -11,12 +11,12 @@ These are the facts about the original system that this repository states, and n
 - The reporting platform was migrated off a legacy GCP project while the client dashboards kept
   running.
 - Old and new pipelines ran side by side.
-- About 90 bronze table pairs were reconciled table by table before the cut-over.
+- 80+ bronze table pairs were reconciled table by table before the cut-over.
 - I was responsible for the migration, as for the architecture, the collectors, the silver and gold
   models, CI/CD and monitoring.
-- After the migration the platform had 45 Cloud Functions (Gen2) and 8 Cloud Run jobs run by 71
-  Cloud Scheduler jobs, and BigQuery held 121 bronze, 13 silver and 16 gold tables, about 2.4 billion
-  rows and 590 GiB (December 2026).
+- After the migration the platform had 50+ Cloud Functions (Gen2) and Cloud Run jobs run by 70+
+  Cloud Scheduler jobs, and BigQuery held 100+ tables with 2+ billion rows and 500+ GiB. These
+  figures are rounded down on purpose.
 
 The legacy schemas, the reconciliation queries, the tolerances, the duration of the parallel run and
 the cut-over steps are not described here, because they are not public and are not reconstructed
@@ -55,7 +55,8 @@ bronze tables in the shapes an older pipeline would plausibly have used: Google 
 under `cost_micros`, Meta account ids with the `act_` prefix, other table and column names. The
 mapping back is configuration, not code: [`pairs.toml`](../adtech/migration/pairs.toml) gives, for
 each pair, the keys, `new column = legacy SQL expression` for every column, the measures and their
-tolerances, and whether the pair is critical for the cut-over.
+tolerances, and whether the pair is critical for the cut-over. A mapped column that is neither a key
+nor a measure is refused, because nothing would compare it.
 
 ### What is compared, per pair
 
@@ -69,14 +70,16 @@ tolerances, and whether the pair is critical for the cut-over.
 | Daily drift | Per date and measure, the totals may differ by at most `max_daily_drift_pct` (0.1%) |
 
 A pair is `PASS`, `WARN` (a problem on a non-critical pair) or `FAIL`. The cut-over is ready only
-when no critical pair fails.
+when no critical pair fails. A `PASS` covers the mapped columns only: the report warns about every
+column of the new table that is not compared, which here are names, currency and the conversion
+columns the simulated legacy tables do not have.
 
 ### The seeded defects and what the demo finds
 
 | Pair | Seeded defect | Found as |
 |---|---|---|
 | Google Ads | one account's day deleted from the new table | 1 key missing from the new table, daily drift on that date: FAIL |
-| Meta | one legacy day loaded twice | 12 duplicate keys in legacy, impressions and spend differ, drift: FAIL |
+| Meta | one legacy day loaded twice | 12 duplicate keys in legacy, impressions, clicks and spend differ, drift: FAIL |
 | TikTok | legacy holds 82% of the last day's spend (an unrestated day) | 13 keys differ in spend beyond tolerance, drift: FAIL |
 | DV360 | legacy revenue off by 0.004 everywhere | 133 differences, all within tolerance: PASS |
 | CM360 | none | PASS |
@@ -87,7 +90,7 @@ Output of `adtech migration-demo`, abridged:
 ```
 pair                       critical  legacy rows  new rows  dates  missing  extra  dup keys  differ  within tol.  status
 google_ads_campaign_daily  yes               121       120     14        1      0         0       0            0  FAIL
-meta_campaign_daily        yes               178       166     14        0      0        12      24            0  FAIL
+meta_campaign_daily        yes               178       166     14        0      0        12      36            0  FAIL
 tiktok_campaign_daily      yes               182       182     14        0      0         0      13            0  FAIL
 dv360_io_daily             yes               133       133     14        0      0         0       0          133  PASS
 cm360_conversions_daily    yes               349       349     14        0      0         0       0            0  PASS
@@ -97,6 +100,9 @@ Cut-over: NOT READY
   blocker: google_ads_campaign_daily: 1 keys missing from the new table
   blocker: meta_campaign_daily: 12 duplicate keys in legacy
   blocker: tiktok_campaign_daily: 13 keys differ in spend beyond tolerance
+  ...
+  warning: google_ads_campaign_daily: not compared: campaign_name, currency, conversions
+  warning: meta_campaign_daily: not compared: campaign_name, currency, purchases
   ...
   warning: fx_rates_daily (non-critical): 10 keys missing from the new table
 ```
@@ -112,7 +118,8 @@ every seeded defect is found and that the clean copy is ready.
 1. Every critical pair is `PASS`: no missing or extra keys, no duplicate keys, no measure difference
    beyond tolerance, no day whose totals drift more than 0.1%.
 2. Every critical pair is compared over at least 7 dates.
-3. Non-critical pairs may warn; their warnings are listed in the report.
+3. Non-critical pairs may warn, and columns that are not compared are named; neither blocks, both are
+   listed in the report.
 
 These numbers are the demo's configuration, not the production thresholds.
 
@@ -134,17 +141,3 @@ General practice, not a description of the original migration:
   fixed period, and keep the reconciliation running after the cut-over until that period ends.
 - Keep the reconciliation report as an artefact of the decision: which pairs, which dates, which
   tolerances, who accepted each warning.
-
-## Interview walkthrough, in five steps
-
-1. **Situation.** A reporting platform on a legacy GCP project had to move without a dashboard
-   outage; old and new pipelines ran side by side.
-2. **Approach.** Reconcile every bronze pair (about 90 in production) before cut-over, table by
-   table, rather than comparing dashboards.
-3. **Technique (reconstructed here).** Mapping in configuration; counts per date, duplicate keys,
-   missing and extra keys, per-key measures with explicit tolerances, daily drift; critical vs
-   non-critical pairs; a cut-over gate that fails loudly.
-4. **What the demo shows.** Seeded defects of each kind are all caught, a float-noise offset passes
-   inside tolerance, a non-critical difference only warns, a clean copy is ready.
-5. **What I would add.** Consumer-by-consumer cut-over behind views, a fixed read-only period for the
-   legacy pipeline, and the report kept as the record of the decision.

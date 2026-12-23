@@ -56,6 +56,7 @@ class GoogleAdsCollector(AccountCollector):
     name = "google_ads"
     table = "bronze_google_ads_campaign_daily"
     schema = SCHEMA
+    amount_column = "cost"
 
     def fetch_account(self, account: Account, start: date, end: date) -> list[dict[str, Any]]:
         rows, token, guard = [], None, PageGuard(self.name)

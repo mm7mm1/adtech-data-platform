@@ -12,6 +12,7 @@ failures, the ones where nothing crashed:
   the held dates have left the window;
 - missed runs: a scheduled run with no row in the run log at all, which is
   what a paused scheduler or a deploy that broke the entry point look like;
+- missed builds: models with no build of any outcome today, for the same reasons;
 - volume: a day with far fewer rows than the days before it;
 - failed builds: models that kept yesterday's table today.
 
@@ -26,13 +27,14 @@ import logging
 import statistics
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Protocol
 
-from adtech.context import NORMAL, RETRY, days_between
+from adtech.context import BUILD_TIMES, NORMAL, RETRY, SCHEDULE, days_between
 from adtech.monitoring.freshness import CHECKS, FreshnessCheck, lagging_tables
 from adtech.monitoring.runlog import BUILD_LOG, RUN_LOG, unresolved_accounts
 from adtech.registry import active_accounts
+from adtech.transform.runner import MODELS
 from adtech.warehouse import BaseWarehouse
 
 log = logging.getLogger(__name__)
@@ -51,6 +53,8 @@ EXPECTED_RUNS = {
     NORMAL: ("media_plan", "fx_rates", *ACCOUNT_TABLES),
     RETRY: tuple(ACCOUNT_TABLES),
 }
+# A run logs itself when it ends; the jobs may take this long (infra/terraform: timeout = "1800s").
+JOB_TIMEOUT = timedelta(minutes=30)
 
 
 @dataclass(frozen=True)
@@ -126,10 +130,13 @@ def silent_accounts(wh: BaseWarehouse, today: date, *, lookback: int = 14) -> di
     return silent
 
 
-def missed_runs(wh: BaseWarehouse, start: date, end: date) -> list[tuple[date, str, str]]:
-    """(day, collector, mode) the scheduler should have started and the run log has no trace of."""
-    if not wh.table_exists(RUN_LOG):
-        return [(day, c, mode) for day in days_between(start, end) for mode, cs in EXPECTED_RUNS.items() for c in cs]
+def due(day: date, slot: time, now: datetime | None) -> bool:
+    """Whether a run scheduled at `slot` on `day` must have logged itself by `now` (None: the day is over)."""
+    return now is None or now >= datetime.combine(day, slot) + JOB_TIMEOUT
+
+
+def missed_runs(wh: BaseWarehouse, start: date, end: date, now: datetime | None = None) -> list[tuple[date, str, str]]:
+    """(day, collector, mode) the scheduler should have started by `now` and the run log has no trace of."""
     seen = {
         (r["run_date"], r["collector"], r["mode"])
         for r in wh.query(
@@ -137,14 +144,28 @@ def missed_runs(wh: BaseWarehouse, start: date, end: date) -> list[tuple[date, s
             "WHERE account_id IS NULL AND run_date BETWEEN ? AND ?",
             [start, end],
         )
+        if wh.table_exists(RUN_LOG)
     }
     return [
         (day, collector, mode)
         for day in days_between(start, end)
         for mode, collectors in EXPECTED_RUNS.items()
         for collector in collectors
-        if (day, collector, mode) not in seen
+        if (day, collector, mode) not in seen and due(day, SCHEDULE[mode], now)
     ]
+
+
+def missed_builds(wh: BaseWarehouse, today: date, now: datetime | None = None) -> list[str]:
+    """Models no build tried today, once the first build of the day is due.
+
+    Only today: a build remakes what the ones before it missed, so an older gap is already closed.
+    """
+    if not due(today, BUILD_TIMES[0], now):
+        return []
+    tried: set[str] = set()
+    if wh.table_exists(BUILD_LOG):
+        tried = {r["model"] for r in wh.query(f"SELECT DISTINCT model FROM {BUILD_LOG} WHERE as_of = ?", [today])}
+    return [m.name for m in MODELS if m.name not in tried]
 
 
 @dataclass(frozen=True)
@@ -200,8 +221,14 @@ def failed_builds(wh: BaseWarehouse, as_of: date) -> list[dict[str, str]]:
 
 
 def health_check(
-    wh: BaseWarehouse, today: date, *, checks: Sequence[FreshnessCheck] = CHECKS, missed_days: int = 7
+    wh: BaseWarehouse,
+    today: date,
+    *,
+    checks: Sequence[FreshnessCheck] = CHECKS,
+    missed_days: int = 7,
+    now: datetime | None = None,
 ) -> list[Alert]:
+    """Every alert as of `today`. With `now`, only the runs and builds due by then are missed."""
     alerts = [Alert(ERROR, "freshness", lag.table, lag.line()) for lag in lagging_tables(wh, today, checks)]
     for platform, keys in sorted(stale_accounts(wh, today).items()):
         alerts.append(
@@ -215,8 +242,11 @@ def health_check(
         first = wh.scalar(f"SELECT MIN(run_date) FROM {RUN_LOG}")
         # An empty run log (Terraform creates ops.run_log before any run) counts from today.
         since = max(since, first if first is not None else today)
-        for day, collector, mode in missed_runs(wh, since, today):
+        for day, collector, mode in missed_runs(wh, since, today, now):
             alerts.append(Alert(ERROR, "missed_run", collector, f"no {mode} run on {day}"))
+        if missing := missed_builds(wh, today, now):
+            what = "any model" if len(missing) == len(MODELS) else ", ".join(missing)
+            alerts.append(Alert(ERROR, "missed_build", "build", f"no build of {what} on {today}"))
     for platform, quiet in sorted(silent_accounts(wh, today).items()):
         listed = ", ".join(f"{account} (last data {last})" for account, last in sorted(quiet.items()))
         alerts.append(Alert(WARNING, "silent_accounts", platform, f"active, but no rows in the window: {listed}"))

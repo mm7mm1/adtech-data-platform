@@ -22,17 +22,17 @@ GCP project while the client dashboards kept running. That code belongs to the a
 repository is a from-scratch reimplementation of the architecture: it contains no production code,
 data or identifiers, and every advertiser, account and number in it is synthetic.
 
-The figures below describe the original system (December 2026). Nothing in this repository
-measures or reproduces them.
+The figures below describe the original system and are rounded down on purpose. Nothing in this
+repository measures or reproduces them.
 
 | | Production |
 |---|---|
-| Deployable units | 45 Cloud Functions (Gen2) and 8 Cloud Run jobs, run by 71 Cloud Scheduler jobs |
+| Deployable units | 50+ Cloud Functions (Gen2) and Cloud Run jobs, run by 70+ Cloud Scheduler jobs |
 | Sources | Google Ads, DV360, CM360, Meta, TikTok, a regional ad network, Google Sheets, public APIs |
-| Warehouse | BigQuery: 121 bronze tables, 13 silver, 16 gold, 50+ SQL models |
-| Data volume | ~2.4 billion rows and ~590 GiB across the layers; bronze alone ~1 billion rows (230 GiB), the largest table ~350 million |
+| Warehouse | BigQuery: 100+ bronze tables, 25+ silver and gold, 50+ SQL models |
+| Data volume | 2+ billion rows and 500+ GiB across the layers, the largest table 300+ million rows |
 | Delivery | CI runs the tests and a secret scan, and deploys only the packages a change reaches |
-| Migration | Old and new pipelines ran side by side, with a table-by-table reconciliation of ~90 bronze pairs before the cut-over |
+| Migration | Old and new pipelines ran side by side, with a table-by-table reconciliation of 80+ bronze pairs before the cut-over |
 | Consumers | Looker Studio dashboards for clients and planners, Google Sheets, a chat alert bot |
 
 I was responsible for the architecture, every collector, the silver and gold models, CI/CD,
@@ -88,7 +88,7 @@ The guarantees the code keeps, each tested:
 - Errors are classified (auth, rate limit, transient, contract, suspicious empty, config); only rate limits and transient errors are retried, with exponential backoff, jitter and a time budget.
 - A response that breaks its contract (a renamed field, a conflicting duplicate, rows outside the window) fails that account instead of loading zeros.
 - An empty answer (accounts or FX rates) over rows the table already holds is held, not written, until an operator confirms it.
-- After missed runs, or an account that failed all day, the next scheduled run reaches back over the gap (up to 14 days), so no date keeps a half-restated number.
+- After missed runs, an FX outage, or an account that failed all day, the next scheduled run reaches back over the gap (up to 14 days), so no date keeps a half-restated number.
 - Reruns and backfills are idempotent: rerunning after a crash ends where one clean run ends.
 - Money is `DECIMAL` from the parser to gold; a test checks that planned plus unmapped spend equals total spend to the cent.
 
@@ -109,8 +109,13 @@ nothing in this repository has done it):
 ```bash
 pip install -e '.[bigquery]'
 export ADTECH_WAREHOUSE=bigquery ADTECH_BQ_PROJECT=<dev project> ADTECH_BQ_LOCATION=EU ADTECH_BQ_DATASET_PREFIX=dev_
-adtech init-warehouse && adtech seed-registry && adtech collect && adtech build && adtech health
+adtech init-warehouse && adtech seed-registry
+day=2026-12-01
+adtech collect --today $day && adtech build --today $day && adtech health --today $day
 ```
+
+On BigQuery the default day is the real date; the synthetic sources have data for September to
+December 2026 only, hence `--today`.
 
 [infra/terraform/README.md](infra/terraform/README.md) describes the scheduled deployment.
 
@@ -123,7 +128,7 @@ adtech init-warehouse && adtech seed-registry && adtech collect && adtech build 
 | [Migration](docs/migration.md) | The migration case study and the reconciliation demo |
 | [Failure scenarios](docs/failure-scenarios.md) | Ten scenarios, what each guarantees and how it is checked |
 | [Data quality](docs/data-quality.md) | Contracts, checks, unique keys, reconciliation tolerances |
-| [Operations](docs/operations.md) | Run log, alerts, and runbooks for ten incident types |
+| [Operations](docs/operations.md) | Run log, alerts, and runbooks for eleven incident types |
 | [Infrastructure](docs/infrastructure.md) | Terraform, CI, deployment safety, cost |
 | [Known limitations](docs/limitations.md) | What this repository does not do or prove |
 | [BigQuery SQL](sql/bigquery/README.md) | The BigQuery form of each warehouse operation |

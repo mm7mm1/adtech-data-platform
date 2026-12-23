@@ -4,17 +4,25 @@
 -- BigQuery, whatever the table size.
 WITH l AS (
     SELECT CAST(date_start AS DATE) AS date, REPLACE(account_id, 'act_', '') AS account_id, campaign_id,
-           impressions, spend
+           impressions, clicks, spend
     FROM `legacy-project.reporting.fb_insights`
     WHERE CAST(date_start AS DATE) BETWEEN @start AND @end
 ),
 t AS (
-    SELECT date, account_id, campaign_id, impressions, spend
+    SELECT date, account_id, campaign_id, impressions, clicks, spend
     FROM `new-project.bronze.meta_campaign_daily`
     WHERE date BETWEEN @start AND @end
 ),
-lk AS (SELECT date, account_id, campaign_id, COUNT(*) AS n, SUM(impressions) AS impressions, SUM(spend) AS spend FROM l GROUP BY 1, 2, 3),
-tk AS (SELECT date, account_id, campaign_id, COUNT(*) AS n, SUM(impressions) AS impressions, SUM(spend) AS spend FROM t GROUP BY 1, 2, 3),
+lk AS (
+    SELECT date, account_id, campaign_id, COUNT(*) AS n,
+           SUM(impressions) AS impressions, SUM(clicks) AS clicks, SUM(spend) AS spend
+    FROM l GROUP BY 1, 2, 3
+),
+tk AS (
+    SELECT date, account_id, campaign_id, COUNT(*) AS n,
+           SUM(impressions) AS impressions, SUM(clicks) AS clicks, SUM(spend) AS spend
+    FROM t GROUP BY 1, 2, 3
+),
 compared AS (
     SELECT
         date, account_id, campaign_id,
@@ -25,6 +33,7 @@ compared AS (
         lk.n > 1 AS duplicated_in_legacy,
         lk.n IS NOT NULL AND tk.n IS NOT NULL
             AND (lk.impressions IS DISTINCT FROM tk.impressions
+                 OR lk.clicks IS DISTINCT FROM tk.clicks
                  OR (lk.spend IS NULL) != (tk.spend IS NULL)
                  OR ABS(CAST(lk.spend AS FLOAT64) - CAST(tk.spend AS FLOAT64)) > 0.01)
             AS differs

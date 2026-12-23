@@ -27,16 +27,18 @@ every skipped account with its status code.
 **Cost.** The skipped account's numbers stay a day old until the retry run. Dashboards show a
 slightly stale number instead of a hole.
 
-## 3. A stateless retry run
+## 3. A retry run that works out its own scope
 
 **Context.** Whatever the morning skipped should be filled in before people read the
 dashboards, without a second full run and without a queue to maintain.
 
-**Decision.** The retry run computes its own scope from the table: the accounts with rows in the
-window whose `_loaded_at` is not today. It refetches only those and writes only those.
+**Decision.** The retry run computes its scope from two places: the table (accounts with rows in the
+window whose `_loaded_at` is not today) and the run log (accounts whose latest scheduled outcome
+today was not a write, which covers an account with no rows in the window at all). It refetches only
+those and writes only those.
 
-**Cost.** An account with no rows in the window at all is not retried. The next morning's run
-pulls its whole window anyway.
+**Cost.** The run log is best-effort: when its row is lost, an account without rows in the window
+waits for the next morning's run, which pulls its whole window anyway.
 
 ## 4. Fail loudly when there is nothing trustworthy to write
 

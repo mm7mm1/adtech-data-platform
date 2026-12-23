@@ -40,7 +40,7 @@ USING (
         REGEXP_EXTRACT(p.campaign_name, r'PL[0-9]{4}') AS plan_line_id,
         p.impressions, p.clicks, p.currency,
         p.cost AS cost_local,
-        CAST(p.cost / fx.units_per_usd AS NUMERIC) AS cost_usd,
+        CAST(ROUND(p.cost / fx.units_per_usd, 6) AS NUMERIC) AS cost_usd,
         p.platform_conversions
     FROM platform_rows AS p
     LEFT JOIN config.platform_accounts AS a

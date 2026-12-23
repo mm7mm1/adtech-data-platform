@@ -5,11 +5,13 @@ the pipeline relies on there: partition pruning on every mutation, NUMERIC money
 partition filters, and transactions that open, close and contain no DDL.
 """
 
+from datetime import date
 from pathlib import Path
 
 import pytest
 import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.bigquery import BigQuery
 
 SQL_DIR = Path(__file__).parent.parent / "sql" / "bigquery"
 FILES = sorted(SQL_DIR.rglob("*.sql"))
@@ -75,6 +77,40 @@ def test_there_is_sql_to_check():
 @pytest.mark.parametrize("path", FILES, ids=lambda p: p.name)
 def test_every_file_parses_as_bigquery(path):
     assert statements(path)
+
+
+@pytest.mark.parametrize("path", FILES, ids=lambda p: p.name)
+def test_no_reserved_word_names_a_column_unquoted(path):
+    """sqlglot parses `rows INT64` and `AS at`; BigQuery reserves both words and would refuse them."""
+    bare = [
+        identifier.name
+        for stmt in statements(path)
+        for identifier in stmt.find_all(exp.Identifier)
+        if not identifier.args.get("quoted") and identifier.name.lower() in BigQuery.Generator.RESERVED_KEYWORDS
+    ]
+    assert bare == []
+
+
+def test_the_reference_merge_selects_what_the_adapter_stages():
+    pytest.importorskip("google.cloud.bigquery")
+    from adtech.bigquery import translate
+    from adtech.transform.runner import MODELS, render
+
+    def shape(select: exp.Expression) -> str:
+        """The query without the project, comments and the spelling of the window's first date."""
+        for table in select.find_all(exp.Table):
+            table.set("catalog", None)
+        for bound in [n for n in select.find_all(exp.GTE) if n.this.name == "date"]:
+            bound.set("expression", exp.Parameter(this=exp.to_identifier("since")))
+        text = select.sql("bigquery", comments=False, normalize=True)
+        # The adapter writes a bare NULL, and wraps the plan line in NULLIF for DuckDB's sake.
+        plan_line = "REGEXP_EXTRACT(p.campaign_name, 'PL[0-9]{4}')"
+        return text.replace("CAST(NULL AS INT64)", "NULL").replace(f"NULLIF({plan_line}, '')", plan_line)
+
+    model = next(m for m in MODELS if m.name == "silver_media_daily")
+    staged = sqlglot.parse_one(translate(render(model, date(2026, 12, 1)), "p").sql, read="bigquery")
+    merge = next(s for s in statements(SQL_DIR / "silver_media_daily_merge.sql") if isinstance(s, exp.Merge))
+    assert shape(merge.args["using"].this) == shape(staged)
 
 
 def mutation_violations(stmts: list[exp.Expression], partitioned: dict[str, str]) -> list[str]:

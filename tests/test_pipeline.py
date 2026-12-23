@@ -137,7 +137,7 @@ def test_a_run_started_by_hand_after_the_build_reaches_the_next_build(tmp_path, 
         wh.close()
 
 
-@pytest.mark.parametrize("minutes", [1, -5], ids=["logged during the build", "logged just before it"])
+@pytest.mark.parametrize("minutes", [1, -25], ids=["logged during the build", "logged before it"])
 def test_a_run_a_build_may_have_missed_reaches_the_next_one(wh, world, minutes):
     from adtech.transform.runner import build, render
 
@@ -184,6 +184,33 @@ def test_a_backfill_carries_the_time_it_ran(tmp_path, real_clock):
         assert wh.last_loaded("bronze_meta_campaign_daily") == real_clock["at"]
     finally:
         wh.close()
+
+
+def test_a_run_after_the_build_is_stamped_after_it_without_a_clock(tmp_path, monkeypatch):
+    # On the synthetic calendar a morning run is stamped 07:00, before the build that has already run.
+    monkeypatch.delenv("ADTECH_CLOCK", raising=False)
+    db = ["--today", str(TODAY), "--db", str(tmp_path / "x.duckdb"), "--seed", "11", "--advertisers", "2"]
+    assert main(["collect", *db]) == 0 and main(["build", *db]) == 0
+    assert main(["collect", "--only", "meta", *db]) == 0
+    wh = Warehouse(db[3])
+    try:
+        assert wh.last_loaded("ops_run_log") > wh.last_loaded("ops_build_log")
+    finally:
+        wh.close()
+
+
+def test_health_at_dawn_does_not_expect_todays_runs(tmp_path, real_clock, capsys):
+    db = str(tmp_path / "x.duckdb")
+    wh = Warehouse(db)
+    simulate(wh, World(seed=11, n_advertisers=2), today=TODAY - timedelta(days=1), days=10, with_incident=False)
+    wh.close()
+    real_clock["at"] = datetime(2026, 10, 20, 6, 30)
+    main(["health", "--db", db])
+    dawn = capsys.readouterr()
+    real_clock["at"] = datetime(2026, 10, 20, 12)
+    assert main(["health", "--db", db]) == 1
+    noon = capsys.readouterr()
+    assert "missed_" not in dawn.out + dawn.err and "missed_" in noon.out + noon.err
 
 
 def test_a_day_that_has_not_come_yet_is_refused(tmp_path, real_clock, capsys):

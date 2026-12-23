@@ -60,7 +60,8 @@ good table with a broken one.
 **Decision.** Each model is built into a staging table of that build alone (`_stg_<table>_<token>`).
 It must be non-empty unless empty is a valid result, and it must pass its checks. Only then does it
 replace the table, in one statement. Two builds that overlap (the schedule and one started by hand)
-therefore never check, merge or drop each other's rows.
+therefore never check, merge or drop each other's staging table. The one that finishes last
+publishes last, and the next incremental build reads again what it may have missed (decision 13).
 
 **Cost.** Checks are SQL conditions written per model. A check that is too weak lets a bad build
 through. A build that dies leaves its staging table behind: on BigQuery it expires after a day, on
@@ -162,7 +163,8 @@ looks that far back.
 any source collector wrote since its last successful build, read from `ops_run_log` and
 `ops_build_log`. "Since" compares two clock readings: a build is stamped when it starts and a run
 when its log row is written, so a run that finishes while a build is reading is found by the next
-one; runs logged up to 15 minutes before the last build are read again as well. The slice is merged
+one; runs logged up to 30 minutes before the last build, the longest a job may run, are read again
+as well. The slice is merged
 in one transaction with a windowed `NOT MATCHED BY SOURCE` delete. A change to its `config_*` inputs,
 fingerprinted in the build log, forces a full rebuild.
 

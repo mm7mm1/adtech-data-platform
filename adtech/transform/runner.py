@@ -41,9 +41,11 @@ log = logging.getLogger(__name__)
 SQL_DIR = Path(__file__).parent / "sql"
 FULL_HISTORY = date(1970, 1, 1)
 # A run's log row becomes readable some time after its stamp (on BigQuery it is a load job), and the
-# jobs' clocks differ a little. Runs stamped this long before the last build are read again: merging
-# a window twice changes nothing, missing it leaves silver short for good.
-LOG_LAG = timedelta(minutes=15)
+# jobs' clocks differ a little. A build that started earlier may also finish later and put back what
+# it read before a run was logged; a job is stopped after 30 minutes (health.JOB_TIMEOUT), so it
+# cannot be older than that. Runs stamped this long before the last build are read again: merging a
+# window twice changes nothing, missing it leaves silver short for good.
+LOG_LAG = timedelta(minutes=30)
 
 
 @dataclass(frozen=True)

@@ -18,7 +18,7 @@ WITH last_build AS (
 rewritten AS (
     SELECT MIN(window_start) AS earliest
     FROM ops.run_log, last_build
-    WHERE _loaded_at >= TIMESTAMP_SUB(last_build.built_at, INTERVAL 15 MINUTE)
+    WHERE _loaded_at >= TIMESTAMP_SUB(last_build.built_at, INTERVAL 30 MINUTE)
       AND account_id IS NULL
       AND status IN ('succeeded', 'partial')
       AND collector IN UNNEST(@collectors)

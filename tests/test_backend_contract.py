@@ -379,6 +379,23 @@ def test_staging_expires_and_what_it_publishes_does_not(backend):
     assert abs(left) < timedelta(minutes=5)
 
 
+def test_a_staging_table_that_cannot_be_dropped_expires(backend, monkeypatch):
+    if backend.name == "duckdb":
+        pytest.skip("DuckDB tables do not expire; the next build drops an abandoned staging table")
+    from google.api_core import exceptions as api_exceptions
+
+    wh = backend.open()
+
+    def unavailable(ref, not_found_ok=False):
+        raise api_exceptions.ServiceUnavailable("try later")
+
+    wh.create_table_as("_stg_gold_pacing_x", "SELECT 1 AS x")
+    monkeypatch.setattr(wh.client, "delete_table", unavailable)  # type: ignore[attr-defined]
+    wh.swap("gold_pacing", "_stg_gold_pacing_x")
+    expiry = backend.client.expiring("gold")
+    assert expiry["pacing"] is None and expiry["_stg_pacing_x"] is not None
+
+
 def terraform_tables() -> dict[str, list[dict[str, str]]]:
     """`dataset.table` -> its columns, from the tables Terraform creates before the first run."""
     text = (Path(__file__).parent.parent / "infra" / "terraform" / "bigquery.tf").read_text()

@@ -522,17 +522,19 @@ class BigQueryWarehouse(BaseWarehouse):
             with boundary(f"expire {local}"):
                 self.client.update_table(table, ["expires"])
         except PlatformError as exc:
-            # Only cleanup insurance: the write itself has not started yet and does not depend on it.
+            # Only cleanup insurance: no write depends on it.
             log.warning("could not set an expiry on %s: %s", local, exc)
 
     def _drop_quietly(self, local: str) -> None:
-        # Cleanup of a staging or load table after the write it served has committed: a leftover
-        # is overwritten by the next run, so failing here would only misreport a good write.
+        # Cleanup of a staging or load table after the write it served has committed: failing here
+        # would only misreport a good write. No later run reuses the name, so a leftover must expire;
+        # `swap` has cleared the expiry of the table it published.
         try:
             with boundary(f"drop {local}"):
                 self.client.delete_table(self.ref(local), not_found_ok=True)
         except PlatformError as exc:
             log.warning("could not drop %s: %s", local, exc)
+            self._expire(local)
 
     def _table(self, local: str) -> Any:
         try:

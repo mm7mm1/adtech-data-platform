@@ -388,3 +388,15 @@ def test_an_fx_answer_that_loses_a_stored_rate_is_refused(wh, world, answer):
         # A window with no fixing at all is never written, confirmed or not.
         with pytest.raises(RuntimeError, match="no fixing"):
             FxCollector(wh, _FxAnswer(real, **answer), sleep=no_sleep).run(confirmed)
+
+
+def test_an_fx_backfill_never_empties_a_range(wh, world):
+    from adtech.collectors.fx import FxCollector
+
+    run_collector(fx_collector(wh, world), RunContext(DAY))
+    before = wh.query("SELECT * EXCLUDE (_loaded_at) FROM bronze_fx_rates_daily ORDER BY ALL")
+    silent = FxCollector(wh, _FxAnswer(Platforms.fake(world, DAY).fx, shift=True), sleep=no_sleep)
+    confirmed = RunContext(DAY, "backfill", accept_empty=frozenset({"fx_rates"}))
+    with pytest.raises(RuntimeError, match="no fixing"):
+        silent.run(confirmed, window=(DAY - timedelta(days=1), DAY - timedelta(days=1)))
+    assert wh.query("SELECT * EXCLUDE (_loaded_at) FROM bronze_fx_rates_daily ORDER BY ALL") == before
